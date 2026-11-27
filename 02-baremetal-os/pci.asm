@@ -16,11 +16,13 @@ default rel
 
 %include "os_constants.inc"
 
-%define PCI_MAX_BUS     16
+%define PCI_MAX_BUS     256
 %define PD_POOL_PAGES   8               ; page directories for MMIO above 4 GiB
 
 extern pdpt_table
 extern pd_tables
+extern console_write_cstr
+extern write_hex64_raw
 
 section .text
 
@@ -35,6 +37,9 @@ global pci_enable_mem_bm
 global pci_find_cap
 global mmio_map
 global pat_set_wc
+global pci_dump
+global pci_enable_bridges
+global pci_assign_bar
 
 ; uint32 pci_cfg_read32(uint16 bdf in edi, uint8 off in esi) -> eax
 pci_cfg_read32:
@@ -331,6 +336,291 @@ pci_find_cap:
     pop     rbx
     ret
 
+; uint64 pci_assign_bar(bdf edi, bar index esi) -> rax = base (0 = failed)
+; If firmware left a memory BAR unassigned (base 0, seen on EC2 m7i-flex
+; for ENA behind PCIe bridges), place it at the start of the parent bridge's
+; window: the prefetchable window for prefetchable BARs, else the memory
+; window, aligned to the BAR size. Assigned BARs are returned unchanged.
+pci_assign_bar:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     ebx, edi                    ; bdf
+    mov     r12d, esi                   ; bar index
+    call    pci_bar                     ; rax = base, rdx = size
+    test    rax, rax
+    jnz     .ret
+    test    rdx, rdx
+    jz      .fail                       ; I/O or unimplemented
+    mov     r13, rdx                    ; size
+    lea     r14d, [r12d * 4 + 0x10]     ; BAR offset
+    mov     edi, ebx
+    mov     esi, r14d
+    call    pci_cfg_read32
+    mov     r15d, eax                   ; BAR flags (bit 3 prefetch, bits 2:1 type)
+
+    ; parent bridge: secondary bus == our bus
+    mov     ebp, ebx
+    shr     ebp, 8                      ; our bus
+    xor     ecx, ecx
+.find:
+    cmp     ecx, 0x10000
+    jae     .fail
+    mov     [rsp], ecx
+    mov     edi, ecx
+    mov     esi, 0x08
+    call    pci_cfg_read32
+    shr     eax, 16
+    cmp     eax, 0x0604
+    jne     .fnext
+    mov     edi, [rsp]
+    mov     esi, 0x18
+    call    pci_cfg_read32
+    shr     eax, 8
+    and     eax, 0xFF                   ; secondary bus
+    cmp     eax, ebp
+    je      .bridge
+.fnext:
+    mov     ecx, [rsp]
+    inc     ecx
+    jmp     .find
+
+.bridge:
+    test    r15d, 8                     ; prefetchable?
+    jz      .memwin
+    mov     edi, [rsp]
+    mov     esi, 0x24
+    call    pci_cfg_read32
+    mov     r8d, eax                    ; limit:base (16 bits each)
+    mov     edi, [rsp]
+    mov     esi, 0x28
+    call    pci_cfg_read32
+    mov     r9d, eax                    ; base upper 32
+    mov     edi, [rsp]
+    mov     esi, 0x2C
+    call    pci_cfg_read32
+    mov     r10d, eax                   ; limit upper 32
+    mov     eax, r8d
+    and     eax, 0xFFF0
+    shl     rax, 16
+    mov     rcx, r9
+    shl     rcx, 32
+    or      rax, rcx                    ; window base
+    mov     edx, r8d
+    shr     edx, 16
+    and     edx, 0xFFF0
+    shl     rdx, 16
+    or      rdx, 0xFFFFF
+    mov     rcx, r10
+    shl     rcx, 32
+    or      rdx, rcx                    ; window limit
+    jmp     .place
+.memwin:
+    mov     edi, [rsp]
+    mov     esi, 0x20
+    call    pci_cfg_read32
+    mov     edx, eax
+    and     eax, 0xFFF0
+    shl     rax, 16                     ; base
+    shr     edx, 16
+    and     edx, 0xFFF0
+    shl     rdx, 16
+    or      rdx, 0xFFFFF                ; limit
+.place:
+    cmp     rax, rdx
+    ja      .fail                       ; window disabled
+    lea     rcx, [r13 - 1]
+    add     rax, rcx
+    not     rcx
+    and     rax, rcx                    ; aligned base
+    lea     rcx, [rax + r13 - 1]
+    cmp     rcx, rdx
+    ja      .fail                       ; does not fit
+    mov     rbp, rax
+    ; write BAR (memory decode off meanwhile)
+    mov     edi, ebx
+    mov     esi, 0x04
+    call    pci_cfg_read16
+    mov     [rsp], eax
+    mov     edx, eax
+    and     edx, ~2
+    mov     edi, ebx
+    mov     esi, 0x04
+    call    pci_cfg_write16
+    mov     edx, r15d
+    and     edx, 0xF
+    or      edx, ebp                    ; low 32 bits | flags
+    mov     edi, ebx
+    mov     esi, r14d
+    call    pci_cfg_write32
+    mov     eax, r15d
+    and     eax, 6
+    cmp     eax, 4                      ; 64-bit BAR
+    jne     .cmd
+    mov     rdx, rbp
+    shr     rdx, 32
+    mov     edi, ebx
+    lea     esi, [r14d + 4]
+    call    pci_cfg_write32
+.cmd:
+    mov     edx, [rsp]
+    mov     edi, ebx
+    mov     esi, 0x04
+    call    pci_cfg_write16
+    mov     rax, rbp
+    jmp     .ret
+.fail:
+    xor     eax, eax
+.ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; void pci_enable_bridges(void): MEM | BUS MASTER on every PCI-to-PCI bridge
+; (class 0x0604), so devices behind them (EC2: ENA on bus 0x27) can DMA.
+pci_enable_bridges:
+    push    rbx
+    xor     ebx, ebx
+.lp:
+    cmp     ebx, 0x10000
+    jae     .done
+    mov     edi, ebx
+    xor     esi, esi
+    call    pci_cfg_read32
+    cmp     ax, 0xFFFF
+    je      .skip_dev
+    mov     edi, ebx
+    mov     esi, 0x08
+    call    pci_cfg_read32
+    shr     eax, 16
+    cmp     eax, 0x0604
+    jne     .next
+    mov     edi, ebx
+    mov     esi, 0x04
+    call    pci_cfg_read16
+    or      eax, (1 << 1) | (1 << 2)
+    mov     edx, eax
+    mov     edi, ebx
+    mov     esi, 0x04
+    call    pci_cfg_write16
+.next:
+    test    ebx, 7
+    jnz     .inc
+    mov     edi, ebx
+    mov     esi, 0x0E
+    call    pci_cfg_read8
+    test    al, 0x80
+    jnz     .inc
+.skip_dev:
+    test    ebx, 7
+    jnz     .inc
+    add     ebx, 8
+    jmp     .lp
+.inc:
+    inc     ebx
+    jmp     .lp
+.done:
+    pop     rbx
+    ret
+
+; void pci_dump(void): "[pci] bb:dd.f vvvv:dddd class cccccc" for every
+; function on buses 0..255 (diagnostics when no NIC is found).
+pci_dump:
+    push    rbx
+    push    r12
+    push    r13
+    xor     ebx, ebx
+    xor     r13d, r13d                  ; functions found
+.lp:
+    cmp     ebx, 0x10000
+    jae     .done
+    mov     edi, ebx
+    xor     esi, esi
+    call    pci_cfg_read32
+    cmp     ax, 0xFFFF
+    je      .skip_dev
+    mov     r12d, eax
+    inc     r13d
+    lea     rdi, [rel d_pre]
+    call    console_write_cstr
+    mov     edi, ebx
+    call    write_hex64_raw
+    lea     rdi, [rel d_id]
+    call    console_write_cstr
+    mov     edi, r12d
+    call    write_hex64_raw
+    lea     rdi, [rel d_cls]
+    call    console_write_cstr
+    mov     edi, ebx
+    mov     esi, 0x08
+    call    pci_cfg_read32
+    mov     edi, eax
+    call    write_hex64_raw
+    ; bridges: bus numbers (0x18), mem window (0x20), pref window (0x24/28/2C), cmd
+    mov     edi, ebx
+    mov     esi, 0x08
+    call    pci_cfg_read32
+    shr     eax, 16
+    cmp     eax, 0x0604
+    jne     .no_br
+    mov     r12d, 0x18
+.br_lp:
+    lea     rdi, [rel d_br]
+    call    console_write_cstr
+    mov     edi, ebx
+    mov     esi, r12d
+    call    pci_cfg_read32
+    mov     edi, eax
+    call    write_hex64_raw
+    add     r12d, 4
+    cmp     r12d, 0x30
+    jb      .br_lp
+    lea     rdi, [rel d_cmd]
+    call    console_write_cstr
+    mov     edi, ebx
+    mov     esi, 0x04
+    call    pci_cfg_read32
+    mov     edi, eax
+    call    write_hex64_raw
+.no_br:
+    lea     rdi, [rel d_nl]
+    call    console_write_cstr
+    test    ebx, 7
+    jnz     .inc
+    mov     edi, ebx
+    mov     esi, 0x0E
+    call    pci_cfg_read8
+    test    al, 0x80
+    jnz     .inc
+.skip_dev:
+    test    ebx, 7
+    jnz     .inc
+    add     ebx, 8
+    jmp     .lp
+.inc:
+    inc     ebx
+    jmp     .lp
+.done:
+    lea     rdi, [rel d_cnt]
+    call    console_write_cstr
+    mov     edi, r13d
+    call    write_hex64_raw
+    lea     rdi, [rel d_nl]
+    call    console_write_cstr
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 ; void mmio_map(uint64 phys rdi, uint64 size rsi, uint32 attr edx)
 ; attr 0 = UC (PCD|PWT), 1 = WC (PAT bit -> PAT entry 4, see pat_set_wc).
 mmio_map:
@@ -405,6 +695,15 @@ pat_set_wc:
     wrmsr
     wbinvd
     ret
+
+section .rodata
+d_pre:  db "[pci] bdf=0x", 0
+d_id:   db " id=0x", 0
+d_cls:  db " class/rev=0x", 0
+d_cnt:  db "[pci] functions found: 0x", 0
+d_nl:   db 10, 0
+d_br:   db " w=0x", 0
+d_cmd:  db " cmd=0x", 0
 
 section .bss
 alignb 4096

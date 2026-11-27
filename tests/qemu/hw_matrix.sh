@@ -39,7 +39,7 @@ fail=0
 for c in "${CASES[@]}"; do
     IFS='|' read -r name machine cpu smp cmdline expect <<<"$c"
     timeout 30 qemu-system-x86_64 -enable-kvm -machine "$machine" -cpu "$cpu" \
-        -m 2048 -smp "$smp" -kernel "$KERNEL" -initrd "$MODEL" -append "$cmdline" \
+        -m 2048 -smp "$smp" -kernel "$KERNEL" -initrd "$MODEL" -append "shutdown=1 $cmdline" \
         -display none -serial "file:$TMP/serial.txt" -monitor none -no-reboot </dev/null
     hw=$(tr -d '\r' < "$TMP/serial.txt" | grep -ao '\[hw\].*' | head -1)
     res=PASS

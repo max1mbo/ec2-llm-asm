@@ -54,6 +54,7 @@ extern ena_tx
 extern ena_rx_poll
 extern ena_rx_release
 extern ena_mac
+extern pci_dump
 extern timer_ns
 extern console_write_cstr
 extern write_hex64_raw
@@ -166,6 +167,7 @@ net_init:
 .fail:
     lea     rsi, [rel msg_nonic]
     call    log_str
+    call    pci_dump
     mov     eax, -1
     pop     rbx
     ret

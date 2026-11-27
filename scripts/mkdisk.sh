@@ -18,10 +18,11 @@
 # ============================================================================
 set -euo pipefail
 
-usage() { echo "usage: mkdisk.sh <asm-llm-os.elf> <model.asmbin> <out.img> [cmdline]" >&2; exit 1; }
+usage() { echo "usage: mkdisk.sh <asm-llm-os.elf> <model.asmbin|none> <out.img> [cmdline]" >&2; exit 1; }
 KERNEL_ELF="${1:-}"; MODEL_BIN="${2:-}"; OUT_IMG="${3:-}"; CMDLINE="${4:-}"
 [[ -n "$KERNEL_ELF" && -n "$MODEL_BIN" && -n "$OUT_IMG" ]] || usage
-for f in "$KERNEL_ELF" "$MODEL_BIN"; do
+# MODEL_BIN=none: model-free image (e.g. net=echo), no multiboot module
+for f in "$KERNEL_ELF" $([[ "$MODEL_BIN" == none ]] || echo "$MODEL_BIN"); do
     [[ -f "$f" ]] || { echo "error: not found: $f" >&2; exit 1; }
 done
 for t in sgdisk mformat mcopy mmd grub-mkstandalone; do
@@ -31,7 +32,10 @@ done
 
 MiB=$((1024 * 1024))
 GiB=$((1024 * MiB))
-model_bytes=$(stat -c %s "$MODEL_BIN")
+model_bytes=0
+[[ "$MODEL_BIN" == none ]] || model_bytes=$(stat -c %s "$MODEL_BIN")
+MODULE_LINE="module2 /boot/model.asmbin model"
+[[ "$MODEL_BIN" == none ]] && MODULE_LINE=""
 kernel_bytes=$(stat -c %s "$KERNEL_ELF")
 
 # ESP: payload + 64 MiB slack (FAT32 needs >= 65525 clusters -> >= ~33 MiB at 512 B)
@@ -57,7 +61,7 @@ set default=0
 menuentry "asm-llm OS (Qwen3-0.6B, bare metal)" {
     echo "asm-llm: loading kernel + model (multiboot2)..."
     multiboot2 /boot/asm-llm-os.elf ${CMDLINE}
-    module2 /boot/model.asmbin model
+    ${MODULE_LINE}
     boot
 }
 EOF
@@ -84,7 +88,7 @@ mmd -i "$ESP" ::/EFI ::/EFI/BOOT ::/boot ::/boot/grub
 mcopy -i "$ESP" "$WORK/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
 mcopy -i "$ESP" "$WORK/grub.cfg" ::/boot/grub/grub.cfg
 mcopy -i "$ESP" "$KERNEL_ELF" ::/boot/asm-llm-os.elf
-mcopy -i "$ESP" "$MODEL_BIN" ::/boot/model.asmbin
+[[ "$MODEL_BIN" == none ]] || mcopy -i "$ESP" "$MODEL_BIN" ::/boot/model.asmbin
 
 # --- GPT disk ---
 rm -f "$OUT_IMG"

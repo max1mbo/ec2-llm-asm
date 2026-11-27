@@ -460,8 +460,16 @@ kernel_main:
     call    vga_set_color
     pop     rdi
     call    console_write_cstr
+    ; Power off only when asked (shutdown=1, used by local tests); otherwise
+    ; halt so the console log stays readable (EC2 get-console-output).
+    cmp     dword [rel opt_shutdown], 0
+    je      .fatal_halt
     call    tp_shutdown
     call    qemu_shutdown
+.fatal_halt:
+    cli
+    hlt
+    jmp     .fatal_halt
 
 ; ============================================================================
 ; void run_inference(const char *prompt in rdi, int show_boot_ttft in esi)
