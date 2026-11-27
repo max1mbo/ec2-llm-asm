@@ -22,7 +22,7 @@ EC2 Nitro -> UEFI (or legacy BIOS) -> GRUB (ESP on EBS/NVMe) -> multiboot2
 | `ec2/ec2.sh` + `ec2/ebs_upload.py`: image -> EBS snapshot (EBS direct APIs, AWS CLI only) -> AMI -> instance | done |
 | **First boot on EC2** (`m7i-flex.large`, us-west-2, UEFI): greedy tokens identical to local QEMU | **done** ([log](first-boot-m7i-flex.large.txt)) |
 | Run on `c7a.xlarge` (AMD; needs the account on a paid plan) | todo |
-| Interactive chat over EC2 Serial Console | todo |
+| Interactive chat over EC2 Serial Console (`ec2/ec2.sh serial`) | done |
 
 ## First EC2 boot (2026-11-27)
 

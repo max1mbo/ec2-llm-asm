@@ -6,6 +6,7 @@
 #   ec2/ec2.sh register    snapshot -> AMI (hvm, x86_64, ENA flag, boot mode)
 #   ec2/ec2.sh launch      AMI -> instance (no public IP, no key pair)
 #   ec2/ec2.sh console     COM1 output via get-console-output (passive)
+#   ec2/ec2.sh serial      interactive EC2 Serial Console (SSH to COM1; ~. to quit)
 #   ec2/ec2.sh status      instance state + status checks
 #   ec2/ec2.sh terminate   terminate the instance
 #   ec2/ec2.sh cleanup     terminate + deregister AMI + delete snapshot
@@ -118,6 +119,22 @@ cmd_console() {
         --query Output --output text | tr -d '\r'
 }
 
+cmd_serial() {
+    load_state
+    [[ -n "${INSTANCE_ID:-}" ]] || die "no INSTANCE_ID"
+    # Dedicated throwaway key (no passphrase): AWS accepts the pushed public
+    # key for 60 s, only for this instance's serial port.
+    local key="$ROOT/build/serial_ed25519"
+    [[ -f "$key" ]] || ssh-keygen -q -t ed25519 -N "" -C "ec2-llm-asm serial" -f "$key"
+    aws ec2-instance-connect send-serial-console-ssh-public-key \
+        --instance-id "$INSTANCE_ID" --serial-port 0 \
+        --ssh-public-key "file://$key.pub" --query Success --output text >/dev/null
+    log "connected to COM1 of $INSTANCE_ID; press Enter for the prompt, '~.' to disconnect"
+    exec ssh -i "$key" -o IdentitiesOnly=yes \
+        -o UserKnownHostsFile="$ROOT/build/serial_known_hosts" -o StrictHostKeyChecking=accept-new \
+        "$INSTANCE_ID.port0@serial-console.ec2-instance-connect.$AWS_REGION.aws"
+}
+
 cmd_status() {
     load_state
     [[ -n "${INSTANCE_ID:-}" ]] || die "no INSTANCE_ID"
@@ -159,6 +176,7 @@ case "${1:-}" in
     register)  cmd_register ;;
     launch)    cmd_launch ;;
     console)   cmd_console ;;
+    serial)    cmd_serial ;;
     status)    cmd_status ;;
     terminate) cmd_terminate ;;
     cleanup)   cmd_cleanup ;;
