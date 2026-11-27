@@ -123,6 +123,7 @@ There is no dynamic section in this file.
 | `--topp <float>` | `0.95` | Nucleus (top-p) sampling threshold |
 | `--seed <uint>` | `42` | PRNG seed for sampling |
 | `--dump-logits <path>` | none | Dump final prefill logits (`[vocab_size]` FP32) to file |
+| `--no-batch` | off | Prefill token by token instead of batched prefill (chunks of 32 tokens, bit-identical logits) |
 | `--print-tokens` | off | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` CSV lines to stderr |
 | `-h`, `--help` | - | Print usage and exit |
 

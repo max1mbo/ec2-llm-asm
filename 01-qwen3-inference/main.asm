@@ -33,6 +33,8 @@ extern tok_write_stdout
 extern model_init
 extern model_free
 extern transformer_forward
+extern transformer_prefill
+extern g_prefill_batch
 
 section .text
 
@@ -245,8 +247,17 @@ _start:
     lea     rsi, [rel flg_chat]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_nobatch
     mov     dword [rel opt_chat], 1
+    jmp     .arg_next
+
+.chk_nobatch:
+    mov     rdi, r14
+    lea     rsi, [rel flg_nobatch]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_help
+    mov     dword [rel g_prefill_batch], 0
     jmp     .arg_next
 
 .chk_help:
@@ -575,21 +586,15 @@ run_tokens:
     mov     [rel tm_prefill_start], rax
 
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
-    xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
-.prefill_lp:
-    cmp     rbx, r12
-    jae     .prefill_done
-    mov     edi, [r14 + rbx*4]          ; token_id
-    mov     rsi, r13                    ; pos
-    lea     rax, [rbx + 1]
-    xor     edx, edx
-    cmp     rax, r12
-    sete    dl                          ; compute_logits = (i == n_prompt - 1)
-    call    transformer_forward
-    inc     rbx
-    inc     r13
-    jmp     .prefill_lp
+    ; Batched prefill (chunks of g_prefill_batch tokens, bit-identical to the
+    ; per-token path); logits of the last prompt token in CTX_BUF_LOGITS.
+    mov     rdi, r14
+    mov     rsi, r12
+    mov     rdx, r13
+    call    transformer_prefill
+    mov     rbx, r12                    ; i = n_prompt
+    add     r13, r12                    ; pos = g_chat_pos + n_prompt
 
 .prefill_done:
     call    sys_clock_ns
@@ -951,6 +956,7 @@ flg_seed:       db "--seed", 0
 flg_dump:       db "--dump-logits", 0
 flg_ptoks:      db "--print-tokens", 0
 flg_chat:       db "--chat", 0
+flg_nobatch:    db "--no-batch", 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 
@@ -1001,7 +1007,8 @@ msg_usage:
     db "  --topp <float>       Top-p threshold when temp > 0 (default: 0.95)", 10
     db "  --seed <uint>        PRNG seed for sampling (default: 42)", 10
     db "  --dump-logits <path> Dump float32 prefill logits to file", 10
-    db "  --print-tokens       Print prompt & generated token IDs to stderr", 10, 0
+    db "  --print-tokens       Print prompt & generated token IDs to stderr", 10
+    db "  --no-batch           Prefill token by token (default: batches of 32)", 10, 0
 
 section .bss
 alignb 8

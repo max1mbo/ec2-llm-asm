@@ -99,6 +99,8 @@ tokens, greedy, 53 generated tokens), same weights, 2 threads, `m7i-flex.large`
 | C. llama.cpp on Linux | Ubuntu 24.04, `b12819`, `GGML_NATIVE=ON`, GGUF Q8_0 | 155.9 ± 1.0 (pp25) | 19.4 ± 0.05 (tg64) |
 
 Median (min-max) of 5 runs; llama.cpp: mean ± stddev of `llama-bench -r 5`.
+A and B were measured with token-by-token prefill, before batched prefill
+landed (2x prefill at 2 threads locally); prefill rows are due for a rerun.
 A was measured on one instance via the Serial Console (`/clear` between runs),
 B and C together on another one ([log](bench-linux-m7i-flex.large.txt)).
 
@@ -150,6 +152,14 @@ make os-disk CMDLINE='prompt="Hello" shutdown=1' && make os-run-uefi SMP=4 RAM=8
 `make os-run-uefi` approximates Nitro: q35, OVMF, root disk on NVMe.
 
 ## Roadmap
+
+- Rerun A/B on EC2 with batched prefill.
+- TCP/IP over ENA, developed against a **model-free test image**: the same
+  kernel with a tiny echo server instead of the 614 MiB weights, so each EC2
+  iteration uploads a few MiB and boots in seconds. Order: PCI (ECAM) ->
+  virtio-net + ARP/IPv4/ICMP/TCP in QEMU (`nc localhost`) -> ENA on Nitro
+  (admin queue, one polled IO queue pair, LLQ where required) -> echo over
+  `nc` from a /32-restricted security group -> the chat REPL over TCP.
 
 - `c7a.*` (AMD Zen 4) once the account is on a paid plan; non-flex instances
   for stable numbers.

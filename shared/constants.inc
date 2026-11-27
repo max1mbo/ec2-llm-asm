@@ -154,4 +154,19 @@
 %define CTX_BUF_PROBS       360
 %define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
 %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
-%define CTX_SIZE            384
+; Batched-prefill activation buffers (PREFILL_BATCH_MAX tokens each)
+%define CTX_BB_X            384         ; [B][dim]           residual stream
+%define CTX_BB_XB           392         ; [B][dim]           normed input / matmul out
+%define CTX_BB_QKV          400         ; [B][q+2kv]         fused Q|K|V
+%define CTX_BB_ATT          408         ; [B][q_dim]         attention output
+%define CTX_BB_GU           416         ; [B][2*hidden]      fused gate|up
+%define CTX_BB_COS          424         ; [B][head_dim/2]    RoPE cos per position
+%define CTX_BB_SIN          432         ; [B][head_dim/2]    RoPE sin per position
+%define CTX_SIZE            448
+
+; --- Batched prefill ---
+%define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
+%define PREFILL_MAX_K       4096        ; max matmul K for the batched path
+; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
+%define Q8B_XQ_STRIDE       (PREFILL_MAX_K + 64)
+%define Q8B_XS_STRIDE       ((PREFILL_MAX_K / 32) * 4 + 64)

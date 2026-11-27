@@ -41,6 +41,8 @@ extern smp_init
 extern tp_shutdown
 extern model_init
 extern transformer_forward
+extern transformer_prefill
+extern g_prefill_batch
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern argmax_f32
@@ -499,21 +501,15 @@ run_inference:
     mov     [rel tm_prefill_start], rax
 
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
-    xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
-.prefill_lp:
-    cmp     rbx, r12
-    jae     .prefill_done
-    mov     edi, [r14 + rbx*4]
-    mov     rsi, r13
-    lea     rax, [rbx + 1]
-    xor     edx, edx
-    cmp     rax, r12
-    sete    dl                          ; compute_logits = (i == n_prompt - 1)
-    call    transformer_forward
-    inc     rbx
-    inc     r13
-    jmp     .prefill_lp
+    ; Batched prefill (chunks of g_prefill_batch tokens, bit-identical to the
+    ; per-token path); logits of the last prompt token in CTX_BUF_LOGITS.
+    mov     rdi, r14
+    mov     rsi, r12
+    mov     rdx, r13
+    call    transformer_prefill
+    mov     rbx, r12                    ; i = n_prompt
+    add     r13, r12                    ; pos = g_chat_pos + n_prompt
 
 .prefill_done:
     call    timer_ns
@@ -1247,10 +1243,21 @@ parse_cmdline:
     lea     rsi, [rel key_x2apic]
     call    str_eq
     test    eax, eax
-    jz      .chk_ptoks
+    jz      .chk_batch
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel g_opt_x2apic], eax
+    jmp     .tok_lp
+
+.chk_batch:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_batch]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ptoks
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel g_prefill_batch], eax
     jmp     .tok_lp
 
 .chk_ptoks:
@@ -1495,6 +1502,7 @@ key_think:        db "think", 0
 key_raw:          db "raw", 0
 key_shutdown:     db "shutdown", 0
 key_x2apic:       db "x2apic", 0
+key_batch:        db "batch", 0
 key_print_tokens: db "print_tokens", 0
 key_temp:         db "temp", 0
 key_topp:         db "topp", 0

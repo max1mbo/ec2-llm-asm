@@ -42,6 +42,13 @@ extern saxpy_f32_avx2
 
 extern tp_matmul_q8_0
 %if FAST_Q8
+extern quantize_x_q8_0_to
+extern q8b_xq
+extern q8b_xs
+%endif
+extern q8b_n
+extern q8b_out_stride
+%if FAST_Q8
 extern tp_gqa_attn
 %endif
 
@@ -51,6 +58,9 @@ global g_ctx
 global model_init
 global model_free
 global transformer_forward
+global transformer_forward_batch
+global transformer_prefill
+global g_prefill_batch
 %if FAST_Q8
 global gqa_attn_range
 %endif
@@ -59,6 +69,76 @@ global gqa_attn_range
 %macro ALIGN64 1
     add     %1, 63
     and     %1, -64
+%endmacro
+
+; LAYER_PTRS: rax = layer index l -> the 11 tensor pointers of layer l at
+; [rsp + 24 .. rsp + 104] (layout of export_weights.py). rbx = &g_ctx.
+; Clobbers rax, rcx, rdx, r12, r13. Shared by the 1-token and batched forward.
+%macro LAYER_PTRS 0
+    ; Compute all 11 tensor pointers for layer l (matching export_weights.py layout)
+    imul    rax, [rbx + CTX_LAYER_STRIDE]
+    add     rax, [rbx + CTX_LAYERS_PTR]
+
+    mov     [rsp + 24], rax             ; in_norm
+    mov     rcx, [rbx + CTX_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+    mov     [rsp + 32], rax             ; q_norm
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+    mov     [rsp + 40], rax             ; k_norm
+    add     rax, rcx
+    mov     [rsp + 48], rax             ; post_norm
+    mov     rcx, [rbx + CTX_DIM]
+    shl     rcx, 2
+    add     rax, rcx
+
+    ; Helper: row_stride(K) = K + (K >> scale_shift) [3 for v1 fp32, 4 for v2 fp16]
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     r12, [rbx + CTX_DIM]
+    mov     r13, r12
+    shr     r13, cl
+    add     r12, r13                    ; r12 = dim_stride (1152 v1 / 1088 v2)
+
+    ALIGN64 rax
+    mov     [rsp + 56], rax             ; q_proj [q_dim, dim]
+    mov     rcx, [rbx + CTX_Q_DIM]
+    imul    rcx, r12
+    add     rax, rcx
+
+    ALIGN64 rax
+    mov     [rsp + 64], rax             ; k_proj [kv_dim, dim]
+    mov     rcx, [rbx + CTX_KV_DIM]
+    imul    rcx, r12
+    add     rax, rcx
+
+    ALIGN64 rax
+    mov     [rsp + 72], rax             ; v_proj [kv_dim, dim]
+    add     rax, rcx
+
+    ALIGN64 rax
+    mov     [rsp + 80], rax             ; o_proj [dim, q_dim]
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     r13, [rbx + CTX_Q_DIM]
+    mov     rdx, r13
+    shr     rdx, cl
+    add     r13, rdx                    ; q_dim_stride (2304 v1 / 2176 v2)
+    imul    r13, [rbx + CTX_DIM]
+    add     rax, r13
+
+    ALIGN64 rax
+    mov     [rsp + 88], rax             ; gate_proj [hidden_dim, dim]
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    imul    rcx, r12
+    add     rax, rcx
+
+    ALIGN64 rax
+    mov     [rsp + 96], rax             ; up_proj [hidden_dim, dim]
+    add     rax, rcx
+
+    ALIGN64 rax
+    mov     [rsp + 104], rax            ; down_proj [dim, hidden_dim]
 %endmacro
 
 ; ----------------------------------------------------------------------------
@@ -309,6 +389,63 @@ model_init:
     vmovss  xmm0, [rbx + CTX_ROPE_THETA]
     call    init_rope_freqs
 
+%if FAST_Q8
+    ; Batched-prefill activation buffers (PREFILL_BATCH_MAX tokens), separate
+    ; allocation; on failure CTX_BB_X stays 0 and prefill runs per token.
+    mov     qword [rbx + CTX_BB_X], 0
+    mov     rdi, [rbx + CTX_DIM]
+    shl     rdi, 3                      ; 2 x dim x 4 (X, XB)
+    mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    add     rdi, rax                    ; + (q + 2kv) x 4
+    mov     rax, [rbx + CTX_Q_DIM]
+    shl     rax, 2
+    add     rdi, rax                    ; + q x 4
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    shl     rax, 3
+    add     rdi, rax                    ; + 2 x hidden x 4
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 2
+    add     rdi, rax                    ; + 2 x (head_dim / 2) x 4
+    imul    rdi, rdi, PREFILL_BATCH_MAX
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .bb_skip
+    mov     [rbx + CTX_BB_X], rax
+    mov     rcx, [rbx + CTX_DIM]
+    shl     rcx, 2
+    imul    rcx, rcx, PREFILL_BATCH_MAX
+    add     rax, rcx
+    mov     [rbx + CTX_BB_XB], rax
+    add     rax, rcx
+    mov     [rbx + CTX_BB_QKV], rax
+    mov     rcx, [rbx + CTX_Q_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]
+    add     rcx, [rbx + CTX_KV_DIM]
+    shl     rcx, 2
+    imul    rcx, rcx, PREFILL_BATCH_MAX
+    add     rax, rcx
+    mov     [rbx + CTX_BB_ATT], rax
+    mov     rcx, [rbx + CTX_Q_DIM]
+    shl     rcx, 2
+    imul    rcx, rcx, PREFILL_BATCH_MAX
+    add     rax, rcx
+    mov     [rbx + CTX_BB_GU], rax
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    shl     rcx, 3
+    imul    rcx, rcx, PREFILL_BATCH_MAX
+    add     rax, rcx
+    mov     [rbx + CTX_BB_COS], rax
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    shl     rcx, 1                      ; (head_dim / 2) x 4
+    imul    rcx, rcx, PREFILL_BATCH_MAX
+    add     rax, rcx
+    mov     [rbx + CTX_BB_SIN], rax
+.bb_skip:
+%endif
+
     xor     eax, eax                    ; success!
     jmp     .ret
 
@@ -444,70 +581,7 @@ transformer_forward:
     cmp     rax, [rbx + CTX_N_LAYERS]
     jae     .layers_done
 
-    ; Compute all 11 tensor pointers for layer l (matching export_weights.py layout)
-    imul    rax, [rbx + CTX_LAYER_STRIDE]
-    add     rax, [rbx + CTX_LAYERS_PTR]
-
-    mov     [rsp + 24], rax             ; in_norm
-    mov     rcx, [rbx + CTX_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-    mov     [rsp + 32], rax             ; q_norm
-    mov     rcx, [rbx + CTX_HEAD_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-    mov     [rsp + 40], rax             ; k_norm
-    add     rax, rcx
-    mov     [rsp + 48], rax             ; post_norm
-    mov     rcx, [rbx + CTX_DIM]
-    shl     rcx, 2
-    add     rax, rcx
-
-    ; Helper: row_stride(K) = K + (K >> scale_shift) [3 for v1 fp32, 4 for v2 fp16]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r12, [rbx + CTX_DIM]
-    mov     r13, r12
-    shr     r13, cl
-    add     r12, r13                    ; r12 = dim_stride (1152 v1 / 1088 v2)
-
-    ALIGN64 rax
-    mov     [rsp + 56], rax             ; q_proj [q_dim, dim]
-    mov     rcx, [rbx + CTX_Q_DIM]
-    imul    rcx, r12
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 64], rax             ; k_proj [kv_dim, dim]
-    mov     rcx, [rbx + CTX_KV_DIM]
-    imul    rcx, r12
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 72], rax             ; v_proj [kv_dim, dim]
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 80], rax             ; o_proj [dim, q_dim]
-    mov     ecx, [rbx + CTX_SCALE_SHIFT]
-    mov     r13, [rbx + CTX_Q_DIM]
-    mov     rdx, r13
-    shr     rdx, cl
-    add     r13, rdx                    ; q_dim_stride (2304 v1 / 2176 v2)
-    imul    r13, [rbx + CTX_DIM]
-    add     rax, r13
-
-    ALIGN64 rax
-    mov     [rsp + 88], rax             ; gate_proj [hidden_dim, dim]
-    mov     rcx, [rbx + CTX_HIDDEN_DIM]
-    imul    rcx, r12
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 96], rax             ; up_proj [hidden_dim, dim]
-    add     rax, rcx
-
-    ALIGN64 rax
-    mov     [rsp + 104], rax            ; down_proj [dim, hidden_dim]
+    LAYER_PTRS
 
     ; --- 3a. Input RMSNorm: buf_xb = rmsnorm(buf_x, in_norm) ---
     mov     rdi, [rbx + CTX_BUF_XB]
@@ -834,6 +908,558 @@ transformer_forward:
     pop     rbx
     ret
 
+; ----------------------------------------------------------------------------
+; void transformer_prefill(const uint32 *tokens, uint64 n, uint64 pos0)
+; Prefills n prompt tokens at positions pos0 .. pos0+n-1 and computes the
+; logits of the last one. Uses transformer_forward_batch in chunks of
+; g_prefill_batch tokens (bit-identical to the per-token path), or the
+; per-token transformer_forward when batching is off (g_prefill_batch <= 1),
+; unsupported (FAST_Q8=0, K > PREFILL_MAX_K) or its buffers are missing.
+; ----------------------------------------------------------------------------
+transformer_prefill:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, rdi                    ; tokens
+    mov     r13, rsi                    ; remaining
+    mov     r14, rdx                    ; pos
+    lea     rbx, [rel g_ctx]
+%if FAST_Q8
+    mov     r15d, [rel g_prefill_batch]
+    cmp     r15, PREFILL_BATCH_MAX
+    jbe     .bsz_ok
+    mov     r15, PREFILL_BATCH_MAX
+.bsz_ok:
+    cmp     r15, 2
+    jb      .per_token
+    cmp     qword [rbx + CTX_BB_X], 0
+    je      .per_token
+    mov     rax, [rbx + CTX_DIM]
+    cmp     rax, PREFILL_MAX_K
+    ja      .per_token
+    mov     rax, [rbx + CTX_Q_DIM]
+    cmp     rax, PREFILL_MAX_K
+    ja      .per_token
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    cmp     rax, PREFILL_MAX_K
+    ja      .per_token
+
+.chunk_lp:
+    test    r13, r13
+    jz      .done
+    mov     rdx, r15                    ; c = min(remaining, batch)
+    cmp     r13, rdx
+    jae     .c_ok
+    mov     rdx, r13
+.c_ok:
+    xor     ecx, ecx
+    cmp     r13, rdx
+    sete    cl                          ; logits only for the last chunk
+    mov     rdi, r12
+    mov     rsi, r14
+    push    rdx
+    sub     rsp, 8
+    call    transformer_forward_batch
+    add     rsp, 8
+    pop     rdx
+    lea     r12, [r12 + rdx * 4]
+    add     r14, rdx
+    sub     r13, rdx
+    jmp     .chunk_lp
+%endif
+
+.per_token:
+    test    r13, r13
+    jz      .done
+    mov     edi, [r12]
+    mov     rsi, r14
+    xor     edx, edx
+    cmp     r13, 1
+    sete    dl                          ; compute_logits for the last token
+    call    transformer_forward
+    add     r12, 4
+    inc     r14
+    dec     r13
+    jmp     .per_token
+
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+%if FAST_Q8
+; ----------------------------------------------------------------------------
+; Internal: bb_matmul(W rdi, src rsi, src_stride rdx, K rcx, out r8,
+;                     out_stride r9, M rax)
+; For b in [0, bb_n): quantize src + b*src_stride into batch slot b, then one
+; thread-pool matmul over all rows for all bb_n tokens:
+;   out + b*out_stride = W[M x K] @ src_b
+; ----------------------------------------------------------------------------
+bb_matmul:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     r12, rdi                    ; W
+    mov     r13, rsi                    ; src
+    mov     r14, rdx                    ; src_stride
+    mov     r15, rcx                    ; K
+    mov     rbp, r8                     ; out
+    mov     [rel q8b_out_stride], r9
+    mov     [rsp], rax                  ; M
+
+    xor     ebx, ebx
+.q_lp:
+    cmp     rbx, [rel bb_n]
+    jae     .q_done
+    mov     rdi, rbx
+    imul    rdi, r14
+    add     rdi, r13                    ; src_b
+    mov     rsi, r15                    ; K
+    imul    rdx, rbx, Q8B_XQ_STRIDE
+    lea     rax, [rel q8b_xq]
+    add     rdx, rax
+    imul    rcx, rbx, Q8B_XS_STRIDE
+    lea     rax, [rel q8b_xs]
+    add     rcx, rax
+    call    quantize_x_q8_0_to
+    inc     rbx
+    jmp     .q_lp
+.q_done:
+    mov     rax, [rel bb_n]
+    mov     [rel q8b_n], rax            ; workers now run the batched kernel
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     rdx, rbp
+    mov     rcx, [rsp]
+    mov     r8,  r15
+    call    tp_matmul_q8_0
+    mov     qword [rel q8b_n], 0
+
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void transformer_forward_batch(const uint32 *tokens, uint64 pos0, uint64 B,
+;                                int compute_logits)
+; Forward pass for B (<= PREFILL_BATCH_MAX) consecutive tokens at positions
+; pos0 .. pos0+B-1, layer by layer: the 7 weight matrices of each layer are
+; streamed once for all B tokens (bb_matmul), per-token ops (norms, RoPE,
+; KV store, causal attention over 0..pos0+b) reuse the 1-token routines, so
+; every token's result is bit-identical to transformer_forward. Logits are
+; computed only for the last token (into CTX_BUF_LOGITS), when requested.
+; ----------------------------------------------------------------------------
+transformer_forward_batch:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 216
+    ; [rsp + 0]   = pos0             [rsp + 128] = tokens
+    ; [rsp + 8]   = compute_logits   [rsp + 136] = B
+    ; [rsp + 16]  = layer l          [rsp + 144] = b (token loop)
+    ; [rsp + 24 .. 104] = layer ptrs [rsp + 152] = SX   (dim * 4)
+    ; [rsp + 112] = att_scale (f32)  [rsp + 160] = SQKV ((q + 2kv) * 4)
+    ; [rsp + 116] = gqa_ratio (u32)  [rsp + 168] = SATT (q_dim * 4)
+    ; [rsp + 120] = layer_kv_base    [rsp + 176] = SGU  (2 * hidden * 4)
+    ;                                [rsp + 184] = SCS  ((head_dim / 2) * 4)
+    ;                                [rsp + 192] = saved CTX_BUF_Q
+    ;                                [rsp + 200] = saved CTX_BUF_ATT_OUT
+    mov     [rsp + 0], rsi
+    mov     [rsp + 8], rcx
+    mov     [rsp + 128], rdi
+    mov     [rsp + 136], rdx
+    mov     [rel bb_n], rdx
+    lea     rbx, [rel g_ctx]
+
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    vcvtsi2ss xmm0, xmm0, rax
+    vsqrtss xmm0, xmm0, xmm0
+    vmovss  xmm1, [rel t_one]
+    vdivss  xmm1, xmm1, xmm0
+    vmovss  [rsp + 112], xmm1           ; att_scale = 1 / sqrt(head_dim)
+    mov     rax, [rbx + CTX_N_HEADS]
+    xor     edx, edx
+    div     qword [rbx + CTX_N_KV_HEADS]
+    mov     [rsp + 116], eax            ; gqa_ratio
+
+    mov     rax, [rbx + CTX_DIM]
+    shl     rax, 2
+    mov     [rsp + 152], rax
+    mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    mov     [rsp + 160], rax
+    mov     rax, [rbx + CTX_Q_DIM]
+    shl     rax, 2
+    mov     [rsp + 168], rax
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    shl     rax, 3
+    mov     [rsp + 176], rax
+    mov     rax, [rbx + CTX_HEAD_DIM]
+    shl     rax, 1
+    mov     [rsp + 184], rax
+    mov     rax, [rbx + CTX_BUF_Q]
+    mov     [rsp + 192], rax
+    mov     rax, [rbx + CTX_BUF_ATT_OUT]
+    mov     [rsp + 200], rax
+
+    ; 1. Per token: embedding row -> BX[b], RoPE cos/sin for pos0 + b
+    xor     r12d, r12d
+.emb_lp:
+    cmp     r12, [rsp + 136]
+    jae     .emb_done
+    mov     rax, [rsp + 128]
+    mov     edi, [rax + r12 * 4]        ; token id
+    mov     rax, [rbx + CTX_DIM]
+    mov     ecx, [rbx + CTX_SCALE_SHIFT]
+    mov     rdx, rax
+    shr     rdx, cl
+    add     rdx, rax                    ; emb_row_stride
+    imul    rdi, rdx
+    add     rdi, [rbx + CTX_EMB_PTR]
+    mov     rsi, r12
+    imul    rsi, [rsp + 152]
+    add     rsi, [rbx + CTX_BB_X]
+    mov     rdx, rax
+    call    dequant_row_q8_0
+
+    mov     rdi, r12
+    imul    rdi, [rsp + 184]
+    mov     rsi, rdi
+    add     rdi, [rbx + CTX_BB_COS]
+    add     rsi, [rbx + CTX_BB_SIN]
+    mov     rdx, [rbx + CTX_BUF_INV_FREQ]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    shr     rcx, 1
+    mov     r8,  [rsp + 0]
+    add     r8,  r12                    ; pos0 + b
+    call    compute_rope_cs
+    inc     r12
+    jmp     .emb_lp
+.emb_done:
+
+    ; 2. Layers
+    mov     qword [rsp + 16], 0
+.layer_lp:
+    mov     rax, [rsp + 16]
+    cmp     rax, [rbx + CTX_N_LAYERS]
+    jae     .layers_done
+    LAYER_PTRS
+    mov     rax, [rsp + 16]
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    imul    rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    mov     [rsp + 120], rax            ; layer_kv_base
+
+    ; 2a. BXB[b] = rmsnorm(BX[b], in_norm)
+    xor     r12d, r12d
+.n1_lp:
+    cmp     r12, [rsp + 136]
+    jae     .n1_done
+    mov     rsi, r12
+    imul    rsi, [rsp + 152]
+    mov     rdi, rsi
+    add     rdi, [rbx + CTX_BB_XB]
+    add     rsi, [rbx + CTX_BB_X]
+    mov     rdx, [rsp + 24]
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    inc     r12
+    jmp     .n1_lp
+.n1_done:
+
+    ; 2b. Fused Q|K|V for all tokens: BQKV[b] = Wqkv @ BXB[b]
+    mov     rdi, [rsp + 56]
+    mov     rsi, [rbx + CTX_BB_XB]
+    mov     rdx, [rsp + 152]
+    mov     rcx, [rbx + CTX_DIM]
+    mov     r8,  [rbx + CTX_BB_QKV]
+    mov     r9,  [rsp + 160]
+    mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    call    bb_matmul
+
+    ; 2c. Per token: QK-norm, RoPE, KV store at pos0 + b, causal attention
+    mov     qword [rsp + 144], 0
+.att_tok_lp:
+    mov     rax, [rsp + 144]
+    cmp     rax, [rsp + 136]
+    jae     .att_tok_done
+    imul    rax, [rsp + 160]
+    add     rax, [rbx + CTX_BB_QKV]
+    mov     rbp, rax                    ; rbp = q_b (k_b, v_b follow)
+
+    mov     r12, rbp
+    mov     r13, [rbx + CTX_N_HEADS]
+    mov     r14, [rbx + CTX_HEAD_DIM]
+    shl     r14, 2                      ; head_bytes
+.qn_lp:
+    mov     rdi, r12
+    mov     rsi, r12
+    mov     rdx, [rsp + 32]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    add     r12, r14
+    dec     r13
+    jnz     .qn_lp
+
+    mov     r12, [rbx + CTX_Q_DIM]
+    shl     r12, 2
+    add     r12, rbp                    ; k_b
+    mov     r13, [rbx + CTX_N_KV_HEADS]
+.kn_lp:
+    mov     rdi, r12
+    mov     rsi, r12
+    mov     rdx, [rsp + 40]
+    mov     rcx, [rbx + CTX_HEAD_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    add     r12, r14
+    dec     r13
+    jnz     .kn_lp
+
+    mov     rsi, [rsp + 144]
+    imul    rsi, [rsp + 184]
+    mov     rdx, rsi
+    add     rsi, [rbx + CTX_BB_COS]
+    add     rdx, [rbx + CTX_BB_SIN]
+    mov     rdi, rbp
+    mov     rcx, [rbx + CTX_N_HEADS]
+    mov     r8,  [rbx + CTX_HEAD_DIM]
+    call    rope_apply_avx2
+
+    mov     rsi, [rsp + 144]
+    imul    rsi, [rsp + 184]
+    mov     rdx, rsi
+    add     rsi, [rbx + CTX_BB_COS]
+    add     rdx, [rbx + CTX_BB_SIN]
+    mov     rdi, [rbx + CTX_Q_DIM]
+    shl     rdi, 2
+    add     rdi, rbp                    ; k_b
+    mov     rcx, [rbx + CTX_N_KV_HEADS]
+    mov     r8,  [rbx + CTX_HEAD_DIM]
+    call    rope_apply_avx2
+
+    ; KV store: cache[l, kv_h, pos0 + b, head_dim] (head-major)
+    mov     rax, [rsp + 120]
+    mov     r14, [rbx + CTX_HEAD_DIM]
+    shl     r14, 2                      ; head_bytes
+    mov     r15, [rbx + CTX_MAX_SEQ]
+    imul    r15, r14                    ; kv_head_stride
+    mov     rcx, [rsp + 0]
+    add     rcx, [rsp + 144]
+    imul    rcx, r14
+    add     rax, rcx
+    mov     rdi, [rbx + CTX_BUF_K_CACHE]
+    add     rdi, rax
+    mov     rdx, [rbx + CTX_BUF_V_CACHE]
+    add     rdx, rax
+    mov     rsi, [rbx + CTX_Q_DIM]
+    shl     rsi, 2
+    add     rsi, rbp                    ; k_b
+    mov     r8,  [rbx + CTX_KV_DIM]
+    shl     r8,  2
+    add     r8,  rsi                    ; v_b
+    mov     r12, [rbx + CTX_N_KV_HEADS]
+.kvh_lp:
+    xor     r9d, r9d
+.kvc_lp:
+    cmp     r9, r14
+    jae     .kvh_next
+    vmovups ymm0, [rsi + r9]
+    vmovups ymm1, [r8 + r9]
+    vmovups [rdi + r9], ymm0
+    vmovups [rdx + r9], ymm1
+    add     r9, 32
+    jmp     .kvc_lp
+.kvh_next:
+    add     rsi, r14
+    add     r8,  r14
+    add     rdi, r15
+    add     rdx, r15
+    dec     r12
+    jnz     .kvh_lp
+
+    ; Attention reads q from CTX_BUF_Q and writes CTX_BUF_ATT_OUT: point
+    ; both at this token's slots (restored after the token loop).
+    mov     [rbx + CTX_BUF_Q], rbp
+    mov     rax, [rsp + 144]
+    imul    rax, [rsp + 168]
+    add     rax, [rbx + CTX_BB_ATT]
+    mov     [rbx + CTX_BUF_ATT_OUT], rax
+    mov     rdi, [rsp + 120]
+    mov     rsi, [rsp + 0]
+    add     rsi, [rsp + 144]            ; pos0 + b
+    mov     edx, [rsp + 116]
+    shl     rdx, 32
+    mov     eax, [rsp + 112]
+    or      rdx, rax
+    mov     rcx, [rbx + CTX_N_HEADS]
+    call    tp_gqa_attn
+
+    inc     qword [rsp + 144]
+    jmp     .att_tok_lp
+.att_tok_done:
+    mov     rax, [rsp + 192]
+    mov     [rbx + CTX_BUF_Q], rax
+    mov     rax, [rsp + 200]
+    mov     [rbx + CTX_BUF_ATT_OUT], rax
+
+    ; 2d. Output projection BXB[b] = Wo @ BATT[b]; BX[b] += BXB[b]
+    mov     rdi, [rsp + 80]
+    mov     rsi, [rbx + CTX_BB_ATT]
+    mov     rdx, [rsp + 168]
+    mov     rcx, [rbx + CTX_Q_DIM]
+    mov     r8,  [rbx + CTX_BB_XB]
+    mov     r9,  [rsp + 152]
+    mov     rax, [rbx + CTX_DIM]
+    call    bb_matmul
+    call    bb_residual
+
+    ; 2e. BXB[b] = rmsnorm(BX[b], post_norm)
+    xor     r12d, r12d
+.n2_lp:
+    cmp     r12, [rsp + 136]
+    jae     .n2_done
+    mov     rsi, r12
+    imul    rsi, [rsp + 152]
+    mov     rdi, rsi
+    add     rdi, [rbx + CTX_BB_XB]
+    add     rsi, [rbx + CTX_BB_X]
+    mov     rdx, [rsp + 48]
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+    inc     r12
+    jmp     .n2_lp
+.n2_done:
+
+    ; 2f. Fused gate|up: BGU[b] = Wgu @ BXB[b]; SwiGLU in place per token
+    mov     rdi, [rsp + 88]
+    mov     rsi, [rbx + CTX_BB_XB]
+    mov     rdx, [rsp + 152]
+    mov     rcx, [rbx + CTX_DIM]
+    mov     r8,  [rbx + CTX_BB_GU]
+    mov     r9,  [rsp + 176]
+    mov     rax, [rbx + CTX_HIDDEN_DIM]
+    add     rax, rax
+    call    bb_matmul
+
+    xor     r12d, r12d
+.silu_lp:
+    cmp     r12, [rsp + 136]
+    jae     .silu_done
+    mov     rdi, r12
+    imul    rdi, [rsp + 176]
+    add     rdi, [rbx + CTX_BB_GU]      ; gate_b
+    mov     rsi, [rbx + CTX_HIDDEN_DIM]
+    shl     rsi, 2
+    add     rsi, rdi                    ; up_b
+    mov     rdx, [rbx + CTX_HIDDEN_DIM]
+    call    silu_mul_avx2
+    inc     r12
+    jmp     .silu_lp
+.silu_done:
+
+    ; 2g. Down projection BXB[b] = Wdown @ gate_b; BX[b] += BXB[b]
+    mov     rdi, [rsp + 104]
+    mov     rsi, [rbx + CTX_BB_GU]
+    mov     rdx, [rsp + 176]
+    mov     rcx, [rbx + CTX_HIDDEN_DIM]
+    mov     r8,  [rbx + CTX_BB_XB]
+    mov     r9,  [rsp + 152]
+    mov     rax, [rbx + CTX_DIM]
+    call    bb_matmul
+    call    bb_residual
+
+    inc     qword [rsp + 16]
+    jmp     .layer_lp
+
+.layers_done:
+    cmp     qword [rsp + 8], 0
+    je      .done
+
+    ; 3. Last token only: BX[B-1] -> CTX_BUF_X, final RMSNorm + tied LM head
+    mov     rsi, [rsp + 136]
+    dec     rsi
+    imul    rsi, [rsp + 152]
+    add     rsi, [rbx + CTX_BB_X]
+    mov     rdi, [rbx + CTX_BUF_X]
+    mov     rcx, [rbx + CTX_DIM]
+    rep     movsd
+
+    mov     rdi, [rbx + CTX_BUF_X]
+    mov     rsi, [rbx + CTX_BUF_X]
+    mov     rdx, [rbx + CTX_FINAL_NORM_PTR]
+    mov     rcx, [rbx + CTX_DIM]
+    vmovss  xmm0, [rbx + CTX_RMS_EPS]
+    call    rmsnorm_avx2
+
+    mov     rdi, [rbx + CTX_EMB_PTR]
+    mov     rsi, [rbx + CTX_BUF_X]
+    mov     rdx, [rbx + CTX_BUF_LOGITS]
+    mov     rcx, [rbx + CTX_VOCAB_SIZE]
+    mov     r8,  [rbx + CTX_DIM]
+    call    tp_matmul_q8_0
+
+.done:
+    add     rsp, 216
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; Internal: for b in [0, bb_n): BX[b] += BXB[b]  (rbx = &g_ctx)
+bb_residual:
+    push    r12
+    push    r13
+    sub     rsp, 8
+    mov     r13, [rbx + CTX_DIM]
+    shl     r13, 2                      ; SX
+    xor     r12d, r12d
+.r_lp:
+    cmp     r12, [rel bb_n]
+    jae     .r_done
+    mov     rdi, r12
+    imul    rdi, r13
+    mov     rsi, rdi
+    add     rdi, [rbx + CTX_BB_X]
+    add     rsi, [rbx + CTX_BB_XB]
+    mov     rdx, [rbx + CTX_DIM]
+    call    vec_add_avx2
+    inc     r12
+    jmp     .r_lp
+.r_done:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    ret
+%endif
+
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
 ; void gqa_attn_range(uint64 layer_kv_base, uint64 pos, uint64 scale_gqa_packed,
@@ -980,6 +1606,12 @@ section .rodata
 align 4
 t_one: dd 1.0
 
+section .data
+align 4
+g_prefill_batch: dd PREFILL_BATCH_MAX   ; prefill chunk size; <= 1 = per token
+
 section .bss
 alignb 64
 g_ctx: resb CTX_SIZE
+alignb 8
+bb_n:  resq 1                           ; tokens in the current batched forward

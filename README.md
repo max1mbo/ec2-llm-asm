@@ -5,7 +5,7 @@ Zero C, zero C++, zero Rust, zero libc, zero libm, zero runtime dependencies.
 
 Assembled directly with `nasm` and linked with `ld`. Every math kernel (`expf`, `sincosf`, `RMSNorm`, `RoPE`, `SiLU`, `Softmax`), AVX2+FMA+F16C GEMM/GEMV engine, BPE tokenizer, `clone()`/`futex()` thread pool, bare-metal SMP kernel, analytical backward pass, AdamW optimizer, and live Unicode Braille TUI is hand-written x86-64 assembly (`17,252` lines total across all three projects).
 
-> **This fork (`ec2-llm-asm`)** adapts the bare-metal OS (Phase 2) to boot directly as an AWS EC2 Nitro instance: UEFI + Multiboot 2 boot, x2APIC, PIT-free TSC timing, and a raw GPT disk image for EBS. See **[ec2/](ec2/README.md)**.
+> **This fork (`ec2-llm-asm`)** adapts the bare-metal OS (Phase 2) to boot directly as an AWS EC2 Nitro instance: UEFI + Multiboot 2 boot, x2APIC, PIT-free TSC timing, and a raw GPT disk image for EBS. See **[ec2/](ec2/README.md)**. It also adds bit-identical batched prefill to the shared engine (Phase 1 and 2).
 
 ## The Trilogy
 
@@ -31,7 +31,9 @@ Measured on the same machine (**AMD EPYC 7642**, 47C online, 256 MiB L3, DDR4, C
 | **32** | 96.63 tok/s | 103.82 tok/s | **122.51 tok/s** | **1.18x (+18.0%)** | **133.75 tok/s** |
 | **40** | 98.50 tok/s | 105.08 tok/s | **125.86 tok/s** *(peak 126.81)* | **1.20x (+19.8%)** | — |
 
-*(Note: `llama.cpp` uses batched GEMM for prompt prefill `pp34`, whereas `llm.asm` runs token-by-token GEMV. For autoregressive decode `tg64`, `llm.asm` (`FAST_Q8=1`) combines INT8xINT8 AVX2 `vpmaddubsw`/`vpmaddwd`, `.asmbin` v2 FP16 block scales (`F16C vcvtph2ps`), monotonic next-row prefetch, contiguous head-major KV-cache, and parallel GQA attention — beating `llama.cpp` by +18%..+36% across 1..40 threads while producing bit-exact deterministic outputs across all thread counts. The bare-metal OS gains another ~10% from 2 MiB huge-page identity mapping.)*
+*(Note: `llama.cpp` uses batched GEMM for prompt prefill `pp34`, whereas `llm.asm` ran token-by-token GEMV in these measurements; this fork adds batched prefill (chunks of 32 tokens, each weight row streamed once per chunk, bit-identical logits): 2.0-2.2x at 2 threads and 4.3-6.3x at 8 threads on a Ryzen 9 7900.)*
+
+*(Original note: For autoregressive decode `tg64`, `llm.asm` (`FAST_Q8=1`) combines INT8xINT8 AVX2 `vpmaddubsw`/`vpmaddwd`, `.asmbin` v2 FP16 block scales (`F16C vcvtph2ps`), monotonic next-row prefetch, contiguous head-major KV-cache, and parallel GQA attention — beating `llama.cpp` by +18%..+36% across 1..40 threads while producing bit-exact deterministic outputs across all thread counts. The bare-metal OS gains another ~10% from 2 MiB huge-page identity mapping.)*
 
 ---
 

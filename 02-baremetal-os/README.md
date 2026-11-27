@@ -200,6 +200,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `print_tokens=0\|1` | `0` | Print `PROMPT_TOKENS:` and `GEN_TOKENS:` markers |
 | `shutdown=0\|1` | `0` | Power off via ACPI after batch prompt completes |
 | `x2apic=0\|1` | `0` | Force x2APIC (MSR) mode on all cores (testing; auto-detected otherwise) |
+| `batch=N` | `32` | Prefill chunk size (`0`/`1` = token by token); batched prefill is bit-identical |
 
 Both `key="a b"` and GRUB's re-quoted `"key=a b"` forms are accepted.
 
