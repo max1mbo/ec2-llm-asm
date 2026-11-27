@@ -13,3 +13,6 @@ checkpoints/
 .venv/
 __pycache__/
 *.log
+
+# disk images
+*.img
