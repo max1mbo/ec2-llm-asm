@@ -143,11 +143,12 @@ qm terminal 250
 
 ### Option D: Raw GPT Disk Image (UEFI, EC2-style NVMe boot)
 
-Builds a whole-GiB raw disk (`build/asm-llm-os.img`) with an EFI System Partition holding GRUB, the kernel and the model. GRUB boots the kernel via **Multiboot 2**, which hands over the ACPI RSDP (required under UEFI, where the RSDP is not in the BIOS area). The image maps 1:1 onto an EBS volume. Needs `gdisk` (`sgdisk`), `mtools` and `grub-efi-amd64-bin`; no root, no loop mounts. Legacy BIOS GRUB is added only if `grub-pc-bin` is installed (that path is not yet tested).
+Builds a whole-GiB raw disk (`build/asm-llm-os.img`) with an EFI System Partition holding GRUB, the kernel and the model. GRUB boots the kernel via **Multiboot 2**, which hands over the ACPI RSDP (required under UEFI, where the RSDP is not in the BIOS area). The image maps 1:1 onto an EBS volume. Needs `gdisk` (`sgdisk`), `mtools` and `grub-efi-amd64-bin`; no root, no loop mounts. If `grub-pc-bin` is installed, legacy BIOS GRUB is added too, so the same image boots in both EC2 boot modes (`uefi` and `legacy-bios`).
 
 ```bash
 make os-disk MODEL=models/qwen3-0.6b-q8_0.asmbin CMDLINE='prompt="Hello" shutdown=1'
 make os-run-uefi SMP=8     # OVMF + q35 + root disk on NVMe (like EC2 Nitro)
+make os-run-bios-disk SMP=8  # same image, SeaBIOS legacy boot
 ```
 
 Right after SMP bring-up the kernel prints one platform diagnostics line (on EC2 it is visible via `aws ec2 get-console-output`):

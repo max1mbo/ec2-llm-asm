@@ -18,7 +18,7 @@ EC2 Nitro -> UEFI (or legacy BIOS) -> GRUB (ESP on EBS/NVMe) -> multiboot2
 | Kernel: x2APIC (MSR) mode when firmware leaves it on | done, tested in QEMU (`x2apic=1`) |
 | Kernel: Multiboot 2 + ACPI RSDP from the bootloader (UEFI) | done, tested in QEMU + OVMF |
 | Kernel: `[hw]` platform diagnostics line on COM1 | done |
-| Disk image: GPT + FAT32 ESP + GRUB, whole-GiB size for EBS (`scripts/mkdisk.sh`) | done for UEFI; legacy BIOS path written, **untested** (needs `grub-pc-bin`) |
+| Disk image: GPT + FAT32 ESP + GRUB, whole-GiB size for EBS (`scripts/mkdisk.sh`), hybrid UEFI + legacy BIOS | done, both boot modes tested in QEMU (NVMe root) |
 | `ec2/register-ami.sh`: image -> EBS snapshot -> `register-image` | todo |
 | First boot on `c7a.xlarge`, read `[hw]` via `get-console-output` | todo |
 | Interactive chat over EC2 Serial Console | todo |
@@ -28,7 +28,7 @@ EC2 Nitro -> UEFI (or legacy BIOS) -> GRUB (ESP on EBS/NVMe) -> multiboot2
 ```bash
 make os
 tests/qemu/hw_matrix.sh                 # TSC / APIC / ACPI bring-up matrix (stub model)
-tests/qemu/infer_compare.sh             # greedy tokens vs git HEAD: MB1, x2APIC, no PIT, UEFI disk
+tests/qemu/infer_compare.sh             # greedy tokens vs git REF: MB1, x2APIC, no PIT, UEFI disk, BIOS disk
 make os-disk CMDLINE='prompt="Hello" shutdown=1' && make os-run-uefi SMP=4 RAM=8G
 ```
 
@@ -38,7 +38,7 @@ make os-disk CMDLINE='prompt="Hello" shutdown=1' && make os-run-uefi SMP=4 RAM=8
 
 - Register with `--ena-support` (Nitro instance types refuse AMIs without the
   attribute, even though no ENA driver is used), `--virtualization-type hvm`,
-  `--architecture x86_64`, `--boot-mode uefi` (or `legacy-bios` once tested).
+  `--architecture x86_64`, `--boot-mode uefi` or `legacy-bios` (the image supports both).
 - Use `register-image` on an EBS snapshot directly; `import-image` expects a
   supported OS.
 - `aws ec2 get-console-output --latest` returns COM1 output passively: enough
