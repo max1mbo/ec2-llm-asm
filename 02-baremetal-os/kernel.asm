@@ -43,6 +43,11 @@ extern model_init
 extern transformer_forward
 extern transformer_prefill
 extern g_prefill_batch
+extern net_init
+extern net_poll
+extern g_net_mode
+extern g_net_ip
+extern g_net_port
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern argmax_f32
@@ -139,6 +144,21 @@ kernel_main:
     call    parse_cmdline
 .no_cmdline:
 
+    ; net=echo: model-free TCP echo server (no SMP, no model module needed)
+    cmp     dword [rel g_net_mode], 1
+    jne     .not_echo
+    call    net_init
+    test    eax, eax
+    jnz     .err_net
+    mov     edi, 1
+    lea     rsi, [rel msg_echo_ready]
+    call    write_cstr
+.echo_lp:
+    call    net_poll
+    pause
+    jmp     .echo_lp
+.not_echo:
+
     ; Locate .asmbin Multiboot module (flags bit 3 = 0x08, mods_count >= 1)
     mov     eax, [r12 + MBI_FLAGS]
     test    eax, 0x08
@@ -192,6 +212,12 @@ kernel_main:
 
     ; 6. Print colored Bare-Metal OS Boot Banner (80-column clean)
     call    print_boot_banner
+
+    ; net=chat: the REPL also listens on TCP (failure is not fatal)
+    cmp     dword [rel g_net_mode], 2
+    jne     .no_net_chat
+    call    net_init
+.no_net_chat:
 
     ; 7. Batch mode (if prompt= was supplied via kernel cmdline)
     cmp     dword [rel opt_has_prompt], 0
@@ -416,6 +442,9 @@ kernel_main:
     jmp     .fatal
 .err_no_module:
     lea     rdi, [rel msg_err_mod]
+    jmp     .fatal
+.err_net:
+    lea     rdi, [rel msg_err_net]
     jmp     .fatal
 .err_bad_magic:
     lea     rdi, [rel msg_err_magic]
@@ -1254,10 +1283,54 @@ parse_cmdline:
     lea     rsi, [rel key_batch]
     call    str_eq
     test    eax, eax
-    jz      .chk_ptoks
+    jz      .chk_net
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel g_prefill_batch], eax
+    jmp     .tok_lp
+
+.chk_net:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_net]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ip
+    lea     rdi, [rel cmd_val_buf]
+    lea     rsi, [rel val_echo]
+    call    str_eq
+    test    eax, eax
+    jz      .net_not_echo
+    mov     dword [rel g_net_mode], 1
+    jmp     .tok_lp
+.net_not_echo:
+    lea     rdi, [rel cmd_val_buf]
+    lea     rsi, [rel val_chat]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    mov     dword [rel g_net_mode], 2
+    jmp     .tok_lp
+
+.chk_ip:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_ip]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_port
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_ipv4
+    mov     [rel g_net_ip], eax
+    jmp     .tok_lp
+
+.chk_port:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_port]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ptoks
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel g_net_port], eax
     jmp     .tok_lp
 
 .chk_ptoks:
@@ -1413,6 +1486,35 @@ print_hw_diag:
     pop     rbx
     ret
 
+; uint32 parse_ipv4(const char *s rdi) -> eax = a.b.c.d in network byte order
+parse_ipv4:
+    xor     eax, eax
+    xor     ecx, ecx                    ; bit position of the current octet
+    xor     edx, edx                    ; current octet value
+.lp:
+    movzx   r8d, byte [rdi]
+    inc     rdi
+    cmp     r8b, '0'
+    jb      .sep
+    cmp     r8b, '9'
+    ja      .sep
+    imul    edx, edx, 10
+    sub     r8d, '0'
+    add     edx, r8d
+    jmp     .lp
+.sep:
+    and     edx, 255
+    shl     edx, cl
+    or      eax, edx
+    xor     edx, edx
+    add     ecx, 8
+    test    r8b, r8b
+    jz      .ret
+    cmp     ecx, 32
+    jb      .lp
+.ret:
+    ret
+
 section .rodata
 hw_lbl_boot:    db "[hw] boot=mb", 0
 hw_lbl_acpi:    db " acpi=", 0
@@ -1503,6 +1605,13 @@ key_raw:          db "raw", 0
 key_shutdown:     db "shutdown", 0
 key_x2apic:       db "x2apic", 0
 key_batch:        db "batch", 0
+key_net:          db "net", 0
+key_ip:           db "ip", 0
+key_port:         db "port", 0
+val_echo:         db "echo", 0
+val_chat:         db "chat", 0
+msg_echo_ready:   db "[net] echo server ready (model-free mode)", 10, 0
+msg_err_net:      db "[FATAL] network init failed (net=echo)", 10, 0
 key_print_tokens: db "print_tokens", 0
 key_temp:         db "temp", 0
 key_topp:         db "topp", 0

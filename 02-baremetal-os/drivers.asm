@@ -37,6 +37,11 @@ global g_tsc_src
 global hv_sig
 
 extern g_boot_tsc
+extern g_net_mode
+extern net_poll
+extern tcp_take_new_conn
+extern tcp_getc
+extern net_greet
 
 ; ============================================================================
 ; 1. COM1 Serial Driver (0x3F8, 115200 8N1)
@@ -495,6 +500,19 @@ console_readline:
     call    ps2_try_getc
     cmp     eax, -1
     jne     .got_char
+    ; net=chat: TCP is a third input source
+    cmp     dword [rel g_net_mode], 2
+    jne     .idle
+    call    net_poll
+    call    tcp_take_new_conn
+    test    eax, eax
+    jz      .no_new_conn
+    call    net_greet
+.no_new_conn:
+    call    tcp_getc
+    cmp     eax, -1
+    jne     .got_char
+.idle:
     pause
     jmp     .poll
 

@@ -27,6 +27,8 @@ global idt_load
 global gdt64_ptr
 global idt64_ptr
 global pml4_table
+global pdpt_table
+global pd_tables
 global g_mb_magic
 global g_mb_info
 global g_boot_tsc
