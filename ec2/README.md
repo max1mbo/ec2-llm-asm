@@ -15,7 +15,9 @@ client    -> ssh <instance>.port0@serial-console.ec2-instance-connect.<region>.a
 
 **Status: works.** First boot on 2026-11-27 (`m7i-flex.large`, us-west-2, UEFI):
 greedy tokens identical to local QEMU, interactive multi-turn chat over the
-EC2 Serial Console.
+EC2 Serial Console, and **TCP/IP over ENA**: `nc <public-ip> 7777` reaches the
+model over the internet, still with no Linux inside the instance
+([TCP/IP over ENA](#tcpip-over-ena)).
 
 ## Quick start
 
@@ -49,7 +51,7 @@ Nitro), and the instance is terminated, which also discards its console buffer.
 
 | File | Purpose |
 |---|---|
-| `ec2.sh` | `upload` / `register` / `launch` / `console` / `serial` / `status` / `terminate` / `cleanup` / `all`; state in `build/ec2.env`, everything tagged `Project=ec2-llm-asm` |
+| `ec2.sh` | `upload` / `register` / `launch` / `net-plan` / `console` / `serial` / `status` / `terminate` / `cleanup` / `all` (`NET=1 launch`: private IP + public IP + /32 security group); state in `build/ec2.env`, everything tagged `Project=ec2-llm-asm` |
 | `ebs_upload.py` | raw image -> EBS snapshot via the EBS direct APIs using only the AWS CLI (no SDK, S3 or IAM role); zero blocks skipped, 16 parallel PUTs |
 | `bench-linux.sh` | Linux baseline on the same instance type: `launch` / `wait` / `results` / `save` (AMI with prebuilt tools) / `terminate` |
 | `bench/linux-bench.sh` | user-data for that instance: builds llm.asm Phase 1 + llama.cpp, runs both, prints `BENCH|` lines to `/dev/ttyS0`; also runs locally |
@@ -140,12 +142,55 @@ the unikernel snapshot as a second volume (for `model.asmbin`), as
 Rerun the Linux side: `ec2/bench-linux.sh launch && ec2/bench-linux.sh wait &&
 ec2/bench-linux.sh results`.
 
+## TCP/IP over ENA
+
+```bash
+IP=$(ec2/ec2.sh net-plan)            # subnet + free private IP; SG open to this host's /32 (tcp/7777, icmp)
+make os os-disk MODEL=none CMDLINE="net=echo ip=$IP"     # 13 MiB model-free image
+ec2/ec2.sh upload && ec2/ec2.sh register && NET=1 ec2/ec2.sh launch
+ping <public-ip>; echo hi | nc -q 2 <public-ip> 7777    # echo server
+make os-disk CMDLINE="net=chat ip=$IP"                  # same, with the model: chat over nc
+ec2/ec2.sh cleanup                                       # also deletes the security group
+```
+
+The image bakes the private IP into the kernel cmdline, and `launch` assigns
+the same address to the instance, so no DHCP client is needed. Replies go to
+the source MAC of each received frame (the VPC router), so no ARP resolver is
+needed either; the stack only answers ARP for its own address.
+
+What it took on `m7i-flex.large` (kernel log):
+
+```text
+[ena] found bdf=0x00002700 bar0=0xC8700000 bar2=0x00000002A2000000 ver=0x0000000A
+[ena] features=0x942059F6 mtu=0x00002400
+[ena] llq=00000001
+[ena] queues up (TX 32, RX 32)
+[net] nic=ena mac=02:ff:e6:e0:5c:19 ip=172.31.16.100 tcp=7777
+```
+
+- ENA is on **bus 0x27**, behind several levels of Amazon PCIe bridges
+  (`1D0F:0200`); a bus-0 scan does not find it.
+- The firmware **leaves the ENA BARs unassigned** (BAR0 = 0, BAR2 = 64-bit
+  prefetchable at 0): the kernel places them at the start of the parent
+  bridge's memory window (`0xC8700000`) and prefetchable window
+  (`0x2_A2000000`, above 4 GiB).
+- The driver follows the iPXE ENA driver's documented hardware quirks:
+  host info page before CREATE_CQ, MSI-X vector `0xFFFFFFFF`, completions
+  out of order, RX ring kept completely full (newer hardware hashes packets
+  onto ring portions), and **LLQ for TX** (newer hardware requires it).
+- Fatal errors halt instead of powering off (unless `shutdown=1`), otherwise
+  the instance terminates itself and takes the console log with it.
+- Results: ping 30 ms RTT; 1 MiB echoed byte-identically over the internet
+  in ~3 s (64 KiB window); chat: prefill 62 tok/s (batched, vs 29 before),
+  decode ~20 tok/s on 2 vCPUs.
+
 ## Local testing
 
 ```bash
 make os
 tests/qemu/hw_matrix.sh                 # TSC / APIC / ACPI bring-up matrix (stub model)
 tests/qemu/infer_compare.sh             # greedy tokens vs git REF: MB1, x2APIC, no PIT, UEFI disk, BIOS disk
+tests/qemu/net_test.sh                  # virtio-net: 1 MiB echo, reconnects, chat over nc
 make os-disk CMDLINE='prompt="Hello" shutdown=1' && make os-run-uefi SMP=4 RAM=8G
 ```
 
@@ -153,15 +198,9 @@ make os-disk CMDLINE='prompt="Hello" shutdown=1' && make os-run-uefi SMP=4 RAM=8
 
 ## Roadmap
 
-- Rerun A/B on EC2 with batched prefill.
-- TCP/IP over ENA, developed against a **model-free test image**: the same
-  kernel with a tiny echo server instead of the 614 MiB weights, so each EC2
-  iteration uploads a few MiB and boots in seconds. Order: PCI (ECAM) ->
-  virtio-net + ARP/IPv4/ICMP/TCP in QEMU (`nc localhost`) -> ENA on Nitro
-  (admin queue, one polled IO queue pair, LLQ where required) -> echo over
-  `nc` from a /32-restricted security group -> the chat REPL over TCP.
-
-- `c7a.*` (AMD Zen 4) once the account is on a paid plan; non-flex instances
-  for stable numbers.
-- Network: a minimal polled ENA driver (Nitro has no virtio) for an API
-  without the Serial Console's one-session limit.
+- Rerun A/B on EC2 with batched prefill, on non-flex instances
+  (`c7i.large` / `c7a.large`, paid plan) for stable numbers.
+- Network: DHCP instead of a baked-in IP, several concurrent clients (with
+  batched decode), window scaling, WC mapping of the LLQ BAR, an HTTP
+  endpoint instead of the raw line protocol, authentication / TLS before
+  exposing it beyond a single /32.
