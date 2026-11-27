@@ -5,6 +5,8 @@ Zero C, zero C++, zero Rust, zero libc, zero libm, zero runtime dependencies.
 
 Assembled directly with `nasm` and linked with `ld`. Every math kernel (`expf`, `sincosf`, `RMSNorm`, `RoPE`, `SiLU`, `Softmax`), AVX2+FMA+F16C GEMM/GEMV engine, BPE tokenizer, `clone()`/`futex()` thread pool, bare-metal SMP kernel, analytical backward pass, AdamW optimizer, and live Unicode Braille TUI is hand-written x86-64 assembly (`17,252` lines total across all three projects).
 
+> **This fork (`ec2-llm-asm`)** adapts the bare-metal OS (Phase 2) to boot directly as an AWS EC2 Nitro instance: UEFI + Multiboot 2 boot, x2APIC, PIT-free TSC timing, and a raw GPT disk image for EBS. See **[ec2/](ec2/README.md)**.
+
 ## The Trilogy
 
 | Project | Binary | Size | Deps | Key Numbers |
