@@ -60,6 +60,14 @@ section .text
 
 global kernel_main
 
+extern g_boot_proto
+extern g_acpi_src
+extern g_apic_x2
+extern g_opt_x2apic
+extern g_tsc_src
+extern hv_sig
+extern g_smp_online_cpus
+
 ; ============================================================================
 ; void kernel_main(void)
 ; ============================================================================
@@ -164,6 +172,9 @@ kernel_main:
     mov     rdi, [rel opt_req_threads]
     call    smp_init
     mov     [rel g_active_cores], rax
+
+    ; Platform diagnostics line (visible via EC2 get-console-output)
+    call    print_hw_diag
 
     ; 5. Bind Qwen3-0.6B model zero-copy & allocate KV-cache / scratch arena
     mov     rdi, r13                    ; mod_start
@@ -1058,6 +1069,18 @@ parse_cmdline:
     jmp     .tok_lp
 
 .parse_key:
+    ; GRUB re-quotes arguments containing spaces as a whole ("key=a b"),
+    ; so accept a quote before the key as well as after '=' (key="a b").
+    mov     byte [rel cmd_outer_quote], 0
+    mov     al, [rbx]
+    cmp     al, '"'
+    je      .outer_quote
+    cmp     al, "'"
+    jne     .key_start
+.outer_quote:
+    mov     [rel cmd_outer_quote], al
+    inc     rbx
+.key_start:
     ; Extract key up to '=' or whitespace or NUL
     lea     rdi, [rel cmd_key_buf]
     xor     ecx, ecx
@@ -1086,7 +1109,9 @@ parse_cmdline:
     ; Extract value (supports "..." or '...' quoting, or unquoted word)
     lea     r12, [rel cmd_val_buf]
     xor     ecx, ecx
-    mov     dl, 0                       ; quote char (0 = none)
+    mov     dl, [rel cmd_outer_quote]   ; quote char (0 = none)
+    test    dl, dl
+    jnz     .val_lp                     ; "key=value" form: closing quote ends value
     mov     al, [rbx]
     cmp     al, '"'
     je      .start_quote
@@ -1211,10 +1236,21 @@ parse_cmdline:
     lea     rsi, [rel key_shutdown]
     call    str_eq
     test    eax, eax
-    jz      .chk_ptoks
+    jz      .chk_x2apic
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_shutdown], eax
+    jmp     .tok_lp
+
+.chk_x2apic:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_x2apic]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ptoks
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel g_opt_x2apic], eax
     jmp     .tok_lp
 
 .chk_ptoks:
@@ -1285,7 +1321,113 @@ parse_cmdline:
 ; ============================================================================
 ; Read-Only Strings & Constants
 ; ============================================================================
+; ============================================================================
+; void print_hw_diag(void)
+; "[hw] boot=mb2 acpi=bootloader apic=x2apic tsc=kvmclock 2900MHz hv=KVMKVMKVM cpus=4/4"
+; ============================================================================
+print_hw_diag:
+    push    rbx
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_boot]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_boot_proto]
+    call    write_u64
+
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_acpi]
+    call    write_cstr
+    mov     eax, [rel g_acpi_src]
+    cmp     eax, 2
+    jbe     .acpi_ok
+    xor     eax, eax
+.acpi_ok:
+    lea     rbx, [rel hw_acpi_names]
+    mov     rsi, [rbx + rax*8]
+    mov     edi, 1
+    call    write_cstr
+
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_apic]
+    call    write_cstr
+    lea     rsi, [rel hw_xapic]
+    cmp     dword [rel g_apic_x2], 0
+    je      .apic_p
+    lea     rsi, [rel hw_x2apic]
+.apic_p:
+    mov     edi, 1
+    call    write_cstr
+
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_tsc]
+    call    write_cstr
+    mov     eax, [rel g_tsc_src]
+    cmp     eax, TSC_SRC_PIT
+    jbe     .tsc_ok
+    xor     eax, eax
+.tsc_ok:
+    lea     rbx, [rel hw_tsc_names]
+    mov     rsi, [rbx + rax*8]
+    mov     edi, 1
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel hw_sp]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_tsc_mhz]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_mhz]
+    call    write_cstr
+
+    lea     rsi, [rel hv_sig]
+    cmp     byte [rsi], 0
+    jne     .hv_p
+    lea     rsi, [rel hw_dash]
+.hv_p:
+    mov     edi, 1
+    call    write_cstr
+
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_cpus]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_smp_online_cpus]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_slash]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_smp_total_cpus]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    pop     rbx
+    ret
+
 section .rodata
+hw_lbl_boot:    db "[hw] boot=mb", 0
+hw_lbl_acpi:    db " acpi=", 0
+hw_lbl_apic:    db " apic=", 0
+hw_lbl_tsc:     db " tsc=", 0
+hw_lbl_mhz:     db "MHz hv=", 0
+hw_lbl_cpus:    db " cpus=", 0
+hw_sp:          db " ", 0
+hw_dash:        db "-", 0
+hw_xapic:       db "xapic", 0
+hw_x2apic:      db "x2apic", 0
+hw_acpi_none:   db "none", 0
+hw_acpi_bios:   db "bios", 0
+hw_acpi_bl:     db "bootloader", 0
+hw_tsc_default: db "default!", 0
+hw_tsc_hv:      db "cpuid-hv", 0
+hw_tsc_kvm:     db "kvmclock", 0
+hw_tsc_15:      db "cpuid-15", 0
+hw_tsc_pit:     db "pit", 0
+align 8
+hw_acpi_names:  dq hw_acpi_none, hw_acpi_bios, hw_acpi_bl
+hw_tsc_names:   dq hw_tsc_default, hw_tsc_hv, hw_tsc_kvm, hw_tsc_15, hw_tsc_pit
 align 8
 d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
@@ -1352,6 +1494,7 @@ key_threads:      db "threads", 0
 key_think:        db "think", 0
 key_raw:          db "raw", 0
 key_shutdown:     db "shutdown", 0
+key_x2apic:       db "x2apic", 0
 key_print_tokens: db "print_tokens", 0
 key_temp:         db "temp", 0
 key_topp:         db "topp", 0
@@ -1369,6 +1512,7 @@ msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
 ; Kernel State (.bss)
 ; ============================================================================
 section .bss
+cmd_outer_quote:  resb 1
 alignb 8
 g_mod_start:      resq 1
 g_mod_end:        resq 1

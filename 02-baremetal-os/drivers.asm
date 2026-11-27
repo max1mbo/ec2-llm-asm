@@ -5,7 +5,7 @@
 ;   2. VGA Text Mode (0xB8000, 80x25, color attributes, HW cursor, scrolling,
 ;      clean UTF-8 decoder with Cyrillic transliteration on VGA)
 ;   3. PS/2 Keyboard Controller (0x60/0x64 polling, scancode set 1 -> ASCII)
-;   4. PIT Channel 2 + RDTSC calibrated nanosecond timer & microsecond delay
+;   4. TSC timer: CPUID / kvmclock / PIT calibration + TSC microsecond delay
 ;   5. QEMU / Bochs / ACPI clean poweroff
 ; ============================================================================
 
@@ -27,12 +27,14 @@ global console_write_cstr
 global console_putc
 global console_readline
 global ps2_try_getc
-global pit_delay_us
+global delay_us
 global timer_init
 global timer_ns
 global qemu_shutdown
 global g_tsc_hz
 global g_tsc_mhz
+global g_tsc_src
+global hv_sig
 
 extern g_boot_tsc
 
@@ -566,20 +568,29 @@ console_readline:
     ret
 
 ; ============================================================================
-; 4. PIT Channel 2 Delay & RDTSC Calibrated Nanosecond Timer
+; 4. TSC Timer: frequency discovery (CPUID / kvmclock / PIT) + TSC delays
+;
+; Source priority (first plausible value in [100 MHz, 10 GHz] wins):
+;   1. CPUID 0x40000010 hypervisor timing leaf (EAX = TSC kHz)
+;   2. KVM pvclock (MSR 0x4B564D01): tsc_hz = 1e9 * 2^32 / mul / 2^shift
+;   3. CPUID 0x15 (Intel crystal ratio: ECX * EBX / EAX)
+;   4. PIT channel 2 calibration (20 ms window, with timeout and a presence
+;      check, so a VM without an i8254 (e.g. EC2 Nitro) can never hang boot)
+;   5. 2.0 GHz hard-coded default (g_tsc_src = TSC_SRC_DEFAULT -> inaccurate)
 ; ============================================================================
 
-; Internal: wait for exact N PIT ticks (1..65535 in edi) using PIT Channel 2
+; Internal: wait for N PIT ticks (1..65535 in edi) using PIT Channel 2.
+; Returns eax = 0 on terminal count, 1 if the PIT is absent or never fires.
 pit_wait_ticks:
     mov     ecx, edi
     ; Gate CH2 ON (bit 0 = 1), Speaker OFF (bit 1 = 0)
     in      al, PIT_PORT_B
-    and     al, 0xFC                    ; clear bits 0,1
+    and     al, 0xFC
     out     PIT_PORT_B, al
-    or      al, 0x01                    ; enable CH2 gate
+    or      al, 0x01
     out     PIT_PORT_B, al
 
-    ; Program CH2: mode 0 (interrupt on terminal count), lobyte/hibyte
+    ; Program CH2: mode 0 (OUT2 drops low on control word, rises at count 0)
     mov     al, 0xB0
     out     PIT_CMD, al
     mov     al, cl
@@ -587,82 +598,253 @@ pit_wait_ticks:
     mov     al, ch
     out     PIT_CH2_DATA, al
 
-    ; Poll OUT2 (bit 5 of port 0x61) until high
+    ; Presence check: a real i8254 holds OUT2 low right after programming.
+    ; An unclaimed I/O port reads 0xFF (bit 5 high) -> no PIT.
+    in      al, PIT_PORT_B
+    test    al, 0x20
+    jnz     .fail
+
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r8, rax                     ; t0 for timeout
 .wait:
     in      al, PIT_PORT_B
     test    al, 0x20
+    jnz     .ok
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, r8
+    shr     rax, 31                     ; timeout after 2^31 TSC cycles (~0.5 s)
     jz      .wait
+.fail:
+    mov     eax, 1
+    ret
+.ok:
+    xor     eax, eax
     ret
 
-; void pit_delay_us(uint64 us in rdi)
-; Accurate microsecond delay using PIT Channel 2 (supports arbitrary durations).
-pit_delay_us:
-    push    rbx
-    ; Total PIT ticks = us * 1193182 / 1000000
+; void delay_us(uint64 us in rdi) — busy-wait on the calibrated TSC.
+; Clobbers rax, rcx, rdx, r8, r9.
+delay_us:
     mov     rax, rdi
-    mov     rcx, PIT_FREQ_HZ
-    mul     rcx
+    mul     qword [rel g_tsc_hz]        ; rdx:rax = us * tsc_hz
     mov     rcx, 1000000
-    div     rcx
-    test    rax, rax
-    jnz     .have_ticks
-    mov     rax, 1
-.have_ticks:
-    mov     rbx, rax
-.chunk_lp:
-    test    rbx, rbx
-    jz      .done
-    mov     rdi, rbx
-    cmp     rdi, 50000
-    jbe     .run_chunk
-    mov     rdi, 50000
-.run_chunk:
-    sub     rbx, rdi
-    call    pit_wait_ticks
-    jmp     .chunk_lp
-.done:
+    div     rcx                         ; rax = cycles to wait
+    mov     r8, rax
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    mov     r9, rax
+.lp:
+    pause
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    sub     rax, r9
+    cmp     rax, r8
+    jb      .lp
+    ret
+
+; Internal: rax = rax if 100 MHz <= rax <= 10 GHz, else 0
+hz_plausible:
+    cmp     rax, 100000000
+    jb      .bad
+    mov     rcx, 10000000000
+    cmp     rax, rcx
+    ja      .bad
+    ret
+.bad:
+    xor     eax, eax
+    ret
+
+; Internal: CPUID hypervisor timing leaf 0x40000010 -> rax = hz or 0.
+; Also caches the hypervisor vendor signature into hv_sig for kvmclock.
+tsc_hz_hvleaf:
+    push    rbx
+    mov     eax, 1
+    cpuid
+    bt      ecx, 31                     ; hypervisor present?
+    jnc     .none
+    mov     eax, 0x40000000
+    cpuid
+    mov     [rel hv_sig + 0], ebx
+    mov     [rel hv_sig + 4], ecx
+    mov     [rel hv_sig + 8], edx
+    mov     [rel hv_max_leaf], eax
+    cmp     eax, 0x40000010
+    jb      .none
+    cmp     eax, 0x400000FF
+    ja      .none
+    mov     eax, 0x40000010
+    cpuid
+    mov     eax, eax                    ; zero-extend kHz
+    imul    rax, rax, 1000
+    pop     rbx
+    jmp     hz_plausible
+.none:
+    xor     eax, eax
     pop     rbx
     ret
 
-; void timer_init(void)
-; Calibrates RDTSC frequency against PIT Channel 2 using a 20 ms window
-; (23,864 PIT ticks = 20.0003 ms) for accurate bare-metal tok/s timing.
-timer_init:
+; Internal: KVM pvclock -> rax = hz or 0. Registers the time-info page for
+; a single read, then unregisters it so the hypervisor stops writing to RAM.
+tsc_hz_kvmclock:
     push    rbx
+    cmp     dword [rel hv_sig + 0], 0x4B4D564B  ; "KVMK"
+    jne     .none
+    cmp     dword [rel hv_sig + 4], 0x564B4D56  ; "VMKV"
+    jne     .none
+    cmp     dword [rel hv_sig + 8], 0x0000004D  ; "M\0\0\0"
+    jne     .none
+    mov     eax, 0x40000001
+    cpuid
+    bt      eax, 3                      ; KVM_FEATURE_CLOCKSOURCE2
+    jnc     .none
+
+    lea     rax, [rel pvclock_buf]
+    mov     rdx, rax
+    shr     rdx, 32
+    or      eax, 1                      ; enable bit
+    mov     ecx, 0x4B564D01             ; MSR_KVM_SYSTEM_TIME_NEW
+    wrmsr
+
+    mov     ebx, 10000000               ; bounded wait for an even version
+.vwait:
+    mov     eax, [rel pvclock_buf + 0]
+    test    eax, eax
+    jz      .vnext
+    test    eax, 1
+    jz      .vready
+.vnext:
+    pause
+    dec     ebx
+    jnz     .vwait
+.vready:
+    mov     r9d, [rel pvclock_buf + 24] ; tsc_to_system_mul
+    movsx   r10d, byte [rel pvclock_buf + 28] ; tsc_shift (signed)
+
+    xor     eax, eax
+    xor     edx, edx
+    mov     ecx, 0x4B564D01
+    wrmsr                               ; unregister
+
+    test    r9d, r9d
+    jz      .none
+    mov     rax, 0x3B9ACA0000000000     ; 1e9 << 32
+    xor     edx, edx
+    div     r9                          ; rax = 1e9 * 2^32 / mul
+    mov     ecx, r10d
+    test    ecx, ecx
+    js      .neg_shift
+    shr     rax, cl
+    jmp     .out
+.neg_shift:
+    neg     ecx
+    shl     rax, cl
+.out:
+    pop     rbx
+    jmp     hz_plausible
+.none:
+    xor     eax, eax
+    pop     rbx
+    ret
+
+; Internal: CPUID 0x15 (TSC / core crystal ratio) -> rax = hz or 0
+tsc_hz_leaf15:
+    push    rbx
+    xor     eax, eax
+    cpuid
+    cmp     eax, 0x15
+    jb      .none
+    mov     eax, 0x15
+    xor     ecx, ecx
+    cpuid
+    test    eax, eax
+    jz      .none
+    test    ebx, ebx
+    jz      .none
+    test    ecx, ecx
+    jz      .none
+    mov     r8d, eax                    ; denominator
+    mov     eax, ecx                    ; crystal hz
+    mov     ebx, ebx
+    imul    rax, rbx                    ; crystal * numerator
+    xor     edx, edx
+    div     r8
+    pop     rbx
+    jmp     hz_plausible
+.none:
+    xor     eax, eax
+    pop     rbx
+    ret
+
+; Internal: PIT channel 2 calibration (20 ms window) -> rax = hz or 0
+tsc_hz_pit:
     push    r12
-
-    ; Warm up PIT channel 2 briefly (1 ms)
-    mov     edi, 1193
+    mov     edi, 1193                   ; ~1 ms warm-up
     call    pit_wait_ticks
+    test    eax, eax
+    jnz     .none
 
-    ; Measure RDTSC across 23,864 PIT ticks (~20.000 ms)
     lfence
     rdtsc
     shl     rdx, 32
     or      rax, rdx
-    mov     r12, rax                    ; t0
+    mov     r12, rax
 
-    mov     edi, 23864
+    mov     edi, 23864                  ; 23,864 ticks = 20.0003 ms
     call    pit_wait_ticks
+    test    eax, eax
+    jnz     .none
 
     lfence
     rdtsc
     shl     rdx, 32
     or      rax, rdx
     sub     rax, r12                    ; delta_tsc
-
-    ; tsc_hz = (delta_tsc * 1,193,182) / 23864
     mov     rcx, PIT_FREQ_HZ
-    mul     rcx                         ; rdx:rax = delta_tsc * PIT_FREQ_HZ
+    mul     rcx
     mov     rcx, 23864
     div     rcx                         ; rax = tsc_hz
+    pop     r12
+    jmp     hz_plausible
+.none:
+    xor     eax, eax
+    pop     r12
+    ret
 
-    ; Sanity floor (>= 100 MHz) to prevent division by zero in weird emulators
-    cmp     rax, 100000000
-    jae     .hz_ok
-    mov     rax, 2000000000             ; fallback 2.0 GHz
-.hz_ok:
+; void timer_init(void) — sets g_tsc_hz, g_tsc_mhz, g_tsc_src
+timer_init:
+    push    rbx
+    mov     dword [rel hv_sig + 0], 0
+    mov     dword [rel hv_sig + 4], 0
+    mov     dword [rel hv_sig + 8], 0
+    mov     dword [rel hv_sig + 12], 0
+    mov     dword [rel hv_max_leaf], 0
+
+    call    tsc_hz_hvleaf
+    mov     ebx, TSC_SRC_HVLEAF
+    test    rax, rax
+    jnz     .have
+    call    tsc_hz_kvmclock
+    mov     ebx, TSC_SRC_KVMCLOCK
+    test    rax, rax
+    jnz     .have
+    call    tsc_hz_leaf15
+    mov     ebx, TSC_SRC_CPUID15
+    test    rax, rax
+    jnz     .have
+    call    tsc_hz_pit
+    mov     ebx, TSC_SRC_PIT
+    test    rax, rax
+    jnz     .have
+    mov     rax, 2000000000             ; last resort: assume 2.0 GHz
+    mov     ebx, TSC_SRC_DEFAULT
+.have:
     mov     [rel g_tsc_hz], rax
+    mov     [rel g_tsc_src], ebx
 
     ; tsc_mhz = (tsc_hz + 500000) / 1000000
     add     rax, 500000
@@ -670,8 +852,6 @@ timer_init:
     mov     rcx, 1000000
     div     rcx
     mov     [rel g_tsc_mhz], rax
-
-    pop     r12
     pop     rbx
     ret
 
@@ -756,6 +936,11 @@ section .bss
 alignb 8
 g_tsc_hz:       resq 1
 g_tsc_mhz:      resq 1
+g_tsc_src:      resd 1
+hv_max_leaf:    resd 1
+hv_sig:         resb 16                 ; CPUID 0x40000000 vendor (12 B + NUL)
+alignb 64
+pvclock_buf:    resb 64                 ; pvclock_vcpu_time_info (32 B used)
 vga_row:        resd 1
 vga_col:        resd 1
 utf8_cp:        resd 1
