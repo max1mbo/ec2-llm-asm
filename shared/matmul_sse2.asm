@@ -58,6 +58,13 @@ global dequant_row_q8_0
 global matmul_q8_0_range
 global dot_f32_avx2
 global saxpy_f32_avx2
+; Batched-prefill interface of matmul.asm: no batched kernel here
+; (transformer.asm prefills per token when SSE2=1), so q8b_n stays 0.
+global matmul_q8_0_range_any
+global q8b_n
+
+matmul_q8_0_range_any:
+    jmp     matmul_q8_0_range
 
 ; ----------------------------------------------------------------------------
 ; H2F4 v, t1, t2
@@ -615,6 +622,8 @@ q8_inv_127:     dd 0.007874015748031496     ; 1.0f / 127.0f
 section .bss
 alignb 64
 g_fp16_scales: resd 1
+alignb 8
+q8b_n:         resq 1                   ; always 0
 alignb 64
 q8_xw:        resb Q8_MAX_K * 2
 alignb 64

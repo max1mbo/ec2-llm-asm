@@ -59,6 +59,8 @@ extern g_model_err
 extern transformer_forward
 extern cs_note_turn
 extern cs_shift
+extern transformer_prefill
+extern g_prefill_batch
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern argmax_f32
@@ -80,6 +82,9 @@ extern write_hex64_raw
 %if SSE2
 %include "sse2_compat.inc"
 %endif
+
+; Prefill slice between Ctrl-R / BREAK checks (a multiple of PREFILL_BATCH_MAX)
+%define PREFILL_SLICE 128
 
 section .text
 
@@ -783,21 +788,29 @@ run_inference:
     mov     [rel tm_prefill_start], rax
 
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
-    xor     ebx, ebx                    ; i = 0
     mov     r14, [rbp + CTX_BUF_PROMPT]
+    ; Batched prefill (chunks of g_prefill_batch tokens, bit-identical to the
+    ; per-token path) in slices of PREFILL_SLICE tokens, so Ctrl-R / BREAK
+    ; still works mid-prefill; logits of the last prompt token in CTX_BUF_LOGITS.
+    xor     ebx, ebx                    ; i = 0
 .prefill_lp:
-    call    check_reboot_key            ; Ctrl-R / BREAK works mid-prefill
-    cmp     rbx, r12
-    jae     .prefill_done
-    mov     edi, [r14 + rbx*4]
-    mov     rsi, r13
-    lea     rax, [rbx + 1]
-    xor     edx, edx
-    cmp     rax, r12
-    sete    dl                          ; compute_logits = (i == n_prompt - 1)
-    call    transformer_forward
-    inc     rbx
-    inc     r13
+    call    check_reboot_key
+    mov     rsi, r12
+    sub     rsi, rbx                    ; tokens left
+    jz      .prefill_done
+    cmp     rsi, PREFILL_SLICE
+    jbe     .slice_ok
+    mov     esi, PREFILL_SLICE
+.slice_ok:
+    lea     rdi, [r14 + rbx*4]
+    mov     rdx, r13
+    push    rsi
+    sub     rsp, 8
+    call    transformer_prefill
+    add     rsp, 8
+    pop     rsi
+    add     rbx, rsi
+    add     r13, rsi
     jmp     .prefill_lp
 
 .prefill_done:
@@ -1878,10 +1891,25 @@ parse_cmdline:
     lea     rsi, [rel key_shutdown]
     call    str_eq
     test    eax, eax
-    jz      .chk_ptoks
+    jz      .chk_batch
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_shutdown], eax
+    jmp     .tok_lp
+
+.chk_batch:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_batch]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ptoks
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    test    eax, eax
+    jnz     .batch_set
+    inc     eax                         ; batch=0: per token, like batch=1
+.batch_set:
+    mov     [rel g_prefill_batch], eax
     jmp     .tok_lp
 
 .chk_ptoks:
@@ -2091,6 +2119,7 @@ key_think:        db "think", 0
 key_raw:          db "raw", 0
 key_shift:        db "ctx_shift", 0
 key_shutdown:     db "shutdown", 0
+key_batch:        db "batch", 0
 key_print_tokens: db "print_tokens", 0
 %ifdef QWEN35
 key_taps:         db "taps", 0

@@ -186,6 +186,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `selftest=0\|1` | `0` | UEFI boots: also run the RAM read/write and heap allocation tests above 4 GiB (skips the loaded model) |
 | `taps=0\|1` | `0` | qwen35 kernel only: print one `TAP` line (f64 sum, sum of abs, sum of squares, first 8 values) per layer and position, for comparison with a reference via `scripts/diff_taps.py` |
 | `logits=0\|1` | `0` | qwen35 kernel only: print the top-5 logits (`LG id:f32bits`) of every sampled token |
+| `batch=N` | `32` | Prefill chunk size (`0`/`1` = token by token); batched prefill is bit-identical |
 
 ---
 

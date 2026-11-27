@@ -264,5 +264,20 @@
 %define CTX_TPL_THINK_NL    576         ; 1: think=1 appends "<think>\n" (Qwen3.5 template); 0: nothing (Qwen3)
 %define CTX_SIZE            640
 %else
-%define CTX_SIZE            384
+; Batched-prefill activation buffers (PREFILL_BATCH_MAX tokens each); 384..399 free
+%define CTX_BB_X            400         ; [B][dim]           residual stream
+%define CTX_BB_XB           408         ; [B][dim]           normed input / matmul out
+%define CTX_BB_QKV          416         ; [B][q+2kv]         fused Q|K|V
+%define CTX_BB_ATT          424         ; [B][q_dim]         attention output
+%define CTX_BB_GU           432         ; [B][2*hidden]      fused gate|up
+%define CTX_BB_COS          440         ; [B][head_dim/2]    RoPE cos per position
+%define CTX_BB_SIN          448         ; [B][head_dim/2]    RoPE sin per position
+%define CTX_SIZE            456
 %endif
+
+; --- Batched prefill ---
+%define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
+%define PREFILL_MAX_K       4096        ; max matmul K for the batched path
+; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
+%define Q8B_XQ_STRIDE       (PREFILL_MAX_K + 64)
+%define Q8B_XS_STRIDE       ((PREFILL_MAX_K / 32) * 4 + 64)
