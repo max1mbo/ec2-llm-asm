@@ -19,9 +19,32 @@ EC2 Nitro -> UEFI (or legacy BIOS) -> GRUB (ESP on EBS/NVMe) -> multiboot2
 | Kernel: Multiboot 2 + ACPI RSDP from the bootloader (UEFI) | done, tested in QEMU + OVMF |
 | Kernel: `[hw]` platform diagnostics line on COM1 | done |
 | Disk image: GPT + FAT32 ESP + GRUB, whole-GiB size for EBS (`scripts/mkdisk.sh`), hybrid UEFI + legacy BIOS | done, both boot modes tested in QEMU (NVMe root) |
-| `ec2/register-ami.sh`: image -> EBS snapshot -> `register-image` | todo |
-| First boot on `c7a.xlarge`, read `[hw]` via `get-console-output` | todo |
+| `ec2/ec2.sh` + `ec2/ebs_upload.py`: image -> EBS snapshot (EBS direct APIs, AWS CLI only) -> AMI -> instance | done |
+| **First boot on EC2** (`m7i-flex.large`, us-west-2, UEFI): greedy tokens identical to local QEMU | **done** ([log](first-boot-m7i-flex.large.txt)) |
+| Run on `c7a.xlarge` (AMD; needs the account on a paid plan) | todo |
 | Interactive chat over EC2 Serial Console | todo |
+
+## First EC2 boot (2026-11-27)
+
+`m7i-flex.large` (2 vCPU Xeon Platinum 8488C, 8 GiB), us-west-2, `--boot-mode uefi`:
+
+```text
+[hw] boot=mb2 acpi=bootloader apic=xapic tsc=cpuid-hv 2400MHz hv=KVMKVMKVM cpus=2/2
+  RAM   : 8028 MiB | Arena: 449 MiB | Boot: 58.15 ms
+[asm-llm-os] prefill: 25 tok in 848.95 ms (29.45 tok/s)
+[asm-llm-os] decode : 53 tok in 2455.78 ms (21.17 tok/s, cores=2) ctx=80/2048
+```
+
+- Nitro exposes the hypervisor timing leaf (`tsc=cpuid-hv`), signature `KVMKVMKVM`;
+  firmware hands over in xAPIC mode; MADT found via the Multiboot 2 RSDP tag.
+- The guest's ACPI S5 poweroff (`shutdown=1`) works on Nitro: the instance ends with
+  `Client.InstanceInitiatedShutdown` (and is terminated with
+  `--instance-initiated-shutdown-behavior terminate`). Its console buffer is lost
+  then, so use `shutdown=0` when the output matters.
+- New accounts on the AWS free plan can launch only Free Tier types
+  (`m7i-flex.large`, `c7i-flex.large`, `t3.*`, ...).
+- Upload: 1255 non-zero 512 KiB blocks (628 MiB) in 60-90 s with 16 parallel
+  `aws ebs put-snapshot-block` calls.
 
 ## Local testing
 
