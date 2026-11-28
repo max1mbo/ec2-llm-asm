@@ -43,6 +43,7 @@ extern saxpy_f32_avx2
 extern tp_matmul_q8_0
 %if FAST_Q8
 extern quantize_x_q8_0_to
+extern q8b_prep_slot
 extern q8b_xq
 extern q8b_xs
 %endif
@@ -1031,6 +1032,9 @@ bb_matmul:
     lea     rax, [rel q8b_xs]
     add     rcx, rax
     call    quantize_x_q8_0_to
+    mov     rdi, rbx
+    mov     rsi, r15
+    call    q8b_prep_slot               ; VNNI side tables (no-op otherwise)
     inc     rbx
     jmp     .q_lp
 .q_done:

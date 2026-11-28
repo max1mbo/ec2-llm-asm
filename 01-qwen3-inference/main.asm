@@ -35,6 +35,7 @@ extern model_free
 extern transformer_forward
 extern transformer_prefill
 extern g_prefill_batch
+extern g_vnni_allow
 
 section .text
 
@@ -256,8 +257,17 @@ _start:
     lea     rsi, [rel flg_nobatch]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_novnni
     mov     dword [rel g_prefill_batch], 0
+    jmp     .arg_next
+
+.chk_novnni:
+    mov     rdi, r14
+    lea     rsi, [rel flg_novnni]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_help
+    mov     dword [rel g_vnni_allow], 0
     jmp     .arg_next
 
 .chk_help:
@@ -957,6 +967,7 @@ flg_dump:       db "--dump-logits", 0
 flg_ptoks:      db "--print-tokens", 0
 flg_chat:       db "--chat", 0
 flg_nobatch:    db "--no-batch", 0
+flg_novnni:     db "--no-vnni", 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 
@@ -1008,7 +1019,8 @@ msg_usage:
     db "  --seed <uint>        PRNG seed for sampling (default: 42)", 10
     db "  --dump-logits <path> Dump float32 prefill logits to file", 10
     db "  --print-tokens       Print prompt & generated token IDs to stderr", 10
-    db "  --no-batch           Prefill token by token (default: batches of 32)", 10, 0
+    db "  --no-batch           Prefill token by token (default: batches of 32)", 10
+    db "  --no-vnni            Batched prefill without AVX512-VNNI (AVX2 kernel)", 10, 0
 
 section .bss
 alignb 8

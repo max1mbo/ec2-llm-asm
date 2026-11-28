@@ -43,6 +43,9 @@ extern model_init
 extern transformer_forward
 extern transformer_prefill
 extern g_prefill_batch
+extern g_vnni_allow
+extern g_vnni
+extern matmul_detect_vnni
 extern net_init
 extern net_poll
 extern g_net_mode
@@ -391,7 +394,7 @@ kernel_main:
     lea     rsi, [rel cmd_bench]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_knobs
     mov     r13, [rel opt_max_tok]
     mov     r14d, [rel opt_single_turn]
     mov     qword [rel opt_max_tok], 64
@@ -403,6 +406,51 @@ kernel_main:
     mov     [rel opt_max_tok], r13
     mov     [rel opt_single_turn], r14d
     mov     qword [rel g_chat_pos], 0
+    jmp     .repl_loop
+
+.chk_knobs:
+    ; A/B knobs: /vnni 0|1, /batch 0|32 (same host, no reboot)
+    xor     ebx, ebx
+.knob_lp:
+    lea     rax, [rel knob_tab]
+    mov     rsi, [rax + rbx*8]
+    test    rsi, rsi
+    jz      .chk_help
+    mov     rdi, r12
+    call    str_eq
+    test    eax, eax
+    jnz     .knob_hit
+    inc     ebx
+    jmp     .knob_lp
+.knob_hit:
+    cmp     ebx, 2
+    jae     .knob_batch
+    mov     [rel g_vnni_allow], ebx      ; entries 0, 1 = /vnni 0, /vnni 1
+    call    matmul_detect_vnni
+    jmp     .knob_show
+.knob_batch:
+    xor     eax, eax
+    cmp     ebx, 2
+    je      .knob_bset
+    mov     eax, PREFILL_BATCH_MAX
+.knob_bset:
+    mov     [rel g_prefill_batch], eax
+.knob_show:
+    mov     edi, 1
+    lea     rsi, [rel msg_knob_vnni]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_vnni]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_knob_batch]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_prefill_batch]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_knob_end]
+    call    write_cstr
     jmp     .repl_loop
 
 .chk_help:
@@ -1291,10 +1339,21 @@ parse_cmdline:
     lea     rsi, [rel key_batch]
     call    str_eq
     test    eax, eax
-    jz      .chk_net
+    jz      .chk_vnni
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel g_prefill_batch], eax
+    jmp     .tok_lp
+
+.chk_vnni:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_vnni]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_net
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel g_vnni_allow], eax
     jmp     .tok_lp
 
 .chk_net:
@@ -1489,6 +1548,13 @@ print_hw_diag:
     mov     esi, [rel g_smp_total_cpus]
     call    write_u64
     mov     edi, 1
+    lea     rsi, [rel hw_lbl_vnni]
+    call    write_cstr
+    call    matmul_detect_vnni
+    mov     edi, 1
+    mov     esi, eax
+    call    write_u64
+    mov     edi, 1
     lea     rsi, [rel msg_nl]
     call    write_cstr
     pop     rbx
@@ -1530,6 +1596,7 @@ hw_lbl_apic:    db " apic=", 0
 hw_lbl_tsc:     db " tsc=", 0
 hw_lbl_mhz:     db "MHz hv=", 0
 hw_lbl_cpus:    db " cpus=", 0
+hw_lbl_vnni:    db " vnni=", 0
 hw_sp:          db " ", 0
 hw_dash:        db "-", 0
 hw_xapic:       db "xapic", 0
@@ -1565,7 +1632,7 @@ ban_mod_at:     db " MiB @ 0x", 0
 ban_mod_ctx:    db ", 28L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /vnni 0|1, /batch 0|32, /halt, /help)", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
@@ -1597,6 +1664,15 @@ cmd_halt:       db "/halt", 0
 cmd_quit:       db "/quit", 0
 cmd_exit:       db "exit", 0
 cmd_clear:      db "/clear", 0
+cmd_vnni0:      db "/vnni 0", 0
+cmd_vnni1:      db "/vnni 1", 0
+cmd_batch0:     db "/batch 0", 0
+cmd_batch32:    db "/batch 32", 0
+msg_knob_vnni:  db "[vnni=", 0
+msg_knob_batch: db " batch=", 0
+msg_knob_end:   db "]", 10, 0
+align 8
+knob_tab:       dq cmd_vnni0, cmd_vnni1, cmd_batch0, cmd_batch32, 0
 cmd_new:        db "/new", 0
 cmd_reset:      db "/reset", 0
 cmd_think:      db "/think", 0
@@ -1613,6 +1689,7 @@ key_raw:          db "raw", 0
 key_shutdown:     db "shutdown", 0
 key_x2apic:       db "x2apic", 0
 key_batch:        db "batch", 0
+key_vnni:         db "vnni", 0
 key_net:          db "net", 0
 key_ip:           db "ip", 0
 key_port:         db "port", 0

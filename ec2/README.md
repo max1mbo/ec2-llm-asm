@@ -102,7 +102,28 @@ tokens, greedy, 53 generated tokens), same weights, 2 threads, `m7i-flex.large`
 
 Median (min-max) of 5 runs; llama.cpp: mean ± stddev of `llama-bench -r 5`.
 A and B were measured with token-by-token prefill, before batched prefill
-landed (2x prefill at 2 threads locally); prefill rows are due for a rerun.
+landed; see the prefill kernels table below for the current unikernel.
+
+### Prefill kernels (unikernel, one host, same prompt, 2 vCPU)
+
+Switched at runtime with the REPL knobs `/batch 0|32` and `/vnni 0|1` over
+`nc`, 3 runs each, `m7i-flex.large` (Sapphire Rapids), so the host is the same
+for all rows:
+
+| Prefill kernel | tok/s |
+|---|---:|
+| token by token (GEMV, AVX2) | 28.6 (28.5-28.7) |
+| batched 32, AVX2 (`vpmaddubsw`) | 66.1 (63.5-68.2) |
+| batched 32, AVX512-VNNI, 2x4 register tile | **119.3** (115.4-123.3) |
+| llama.cpp on Linux (row C, other host) | 155.9 |
+
+All three asm kernels give bit-identical logits (`make test-vnni`,
+`tests/qemu/infer_compare.sh`). The VNNI kernel biases weights to u8
+(`w xor 0x80`) and starts each int32 lane at `-128 * sum4(x)`, so the integer
+sums equal `vpmaddubsw + vpmaddwd`; scale products, `cvt`, FMA and the
+reduction tree are the same ops in the same order. The remaining gap to
+llama.cpp is mostly the per-block `cvt + mul + fma` (Q8_0 scales per 32
+weights) and no AMX.
 A was measured on one instance via the Serial Console (`/clear` between runs),
 B and C together on another one ([log](bench-linux-m7i-flex.large.txt)).
 
