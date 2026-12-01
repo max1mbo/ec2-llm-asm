@@ -550,12 +550,6 @@ gpt_free:
 .f_toks:
     mov     rdi, [rbx + TRN_TOK_IDS]
     test    rdi, rdi
-    jz      .f_data
-    mov     rsi, [rbx + TRN_DATA_SIZE]
-    call    sys_munmap
-.f_data:
-    mov     rdi, [rbx + TRN_DATA_MMAP]
-    test    rdi, rdi
     jz      .done
     mov     rsi, [rbx + TRN_DATA_SIZE]
     call    sys_munmap
@@ -1533,7 +1527,7 @@ gpt_sample:
     vmovss  [rsp + 20], xmm1
 
     lea     rbx, [rel g_trn]
-    lea     r12, [rel sample_tok_buf]   ; uint32[4096]
+    lea     r12, [rel sample_tok_buf]   ; uint32[8192], window of 4096
     xor     r13d, r13d                  ; tok_len = 0
 
     ; Encode prompt_cstr (supporting literal "\n" -> 0x0A) and echo to stdout
@@ -1568,18 +1562,31 @@ gpt_sample:
 .p_map:
 
     ; Map byte -> token ID via byte_to_id[byte]
-    movzx   eax, byte [rbx + TRN_BYTE_TO_ID + r15]
-    cmp     eax, 0xFF
-    jne     .p_id_ok
-    xor     eax, eax                    ; fallback to token 0
-.p_id_ok:
-    cmp     r13, 4096
-    jae     .p_lp
+    BYTE_TO_TOKEN eax, r15
+    ; Keep the last 4096 prompt tokens: when the 8192 buffer is full, move
+    ; its last 4096 tokens to the front in one pass instead of per byte
+    cmp     r13, 8192
+    jb      .p_store
+    lea     rsi, [r12 + 4096*4]
+    mov     rdi, r12
+    mov     ecx, 4096
+    rep     movsd
+    mov     r13d, 4096
+.p_store:
     mov     [r12 + r13*4], eax
     inc     r13
     jmp     .p_lp
 
 .chk_empty:
+    ; Move the last 4096 prompt tokens to the front for the generation loop
+    cmp     r13, 4096
+    jbe     .p_fits
+    lea     rsi, [r12 + r13*4 - 4096*4]
+    mov     rdi, r12
+    mov     ecx, 4096
+    rep     movsd
+    mov     r13d, 4096
+.p_fits:
     test    r13, r13
     jnz     .gen_start
     mov     dword [r12], 0              ; seed with token 0 ('\n')
@@ -1697,4 +1704,4 @@ alignb 64
 g_trn:          resb TRN_SIZE
 
 alignb 64
-sample_tok_buf: resd 4096
+sample_tok_buf: resd 8192

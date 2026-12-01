@@ -13,9 +13,22 @@ bits 64
 default rel
 
 %include "constants.inc"
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+%endif
 
 %ifndef FAST_Q8
 %define FAST_Q8 1
+%endif
+
+; Batched prefill needs the AVX2 INT8 kernels of matmul.asm (FAST_Q8=1, not SSE2=1)
+%if FAST_Q8 && SSE2 == 0
+%define PREFILL_BATCHED 1
+%else
+%define PREFILL_BATCHED 0
 %endif
 
 %ifndef BARE_METAL
@@ -41,14 +54,14 @@ extern dot_f32_avx2
 extern saxpy_f32_avx2
 
 extern tp_matmul_q8_0
-%if FAST_Q8
+%if PREFILL_BATCHED
 extern quantize_x_q8_0_to
 extern q8b_prep_slot
 extern q8b_xq
 extern q8b_xs
-%endif
 extern q8b_n
 extern q8b_out_stride
+%endif
 %if FAST_Q8
 extern tp_gqa_attn
 %endif
@@ -56,10 +69,13 @@ extern tp_gqa_attn
 section .text
 
 global g_ctx
+global g_model_err
 global model_init
 global model_free
 global transformer_forward
+%if PREFILL_BATCHED
 global transformer_forward_batch
+%endif
 global transformer_prefill
 global g_prefill_batch
 %if FAST_Q8
@@ -192,6 +208,11 @@ model_init:
     js      .err_mmap
 %endif
 
+    ; The whole fixed header must be there before any field is read
+    lea     rax, [rel me_short]
+    cmp     r14, ASMBIN_HEADER_BYTES
+    jb      .err_shape
+
     ; Verify header magic and version (v1 fp32 scales or v2 fp16 scales)
     cmp     dword [r15 + HDR_MAGIC], ASMBIN_MAGIC
     jne     .err_bad_hdr
@@ -201,6 +222,13 @@ model_init:
     cmp     eax, ASMBIN_VERSION_V2
     jne     .err_bad_hdr
 .ver_ok:
+    ; Shape / layout checks
+    mov     rdi, r15
+    mov     rsi, r14
+    call    model_check
+    test    rax, rax
+    jnz     .err_shape
+    mov     eax, [r15 + HDR_VERSION]
     xor     ecx, ecx
     test    dword [r15 + HDR_FLAGS], HDR_FLAG_FP16_SCALES
     setnz   cl
@@ -291,6 +319,10 @@ model_init:
     mov     [rbx + CTX_FINAL_NORM_PTR], rax
 
     ; Compute single anonymous mmap arena size for all activation buffers + KV cache
+    ; No sum or product below can wrap: model_check bounds dim, hidden_dim, q_dim
+    ; and kv_dim by MODEL_MAX_K (2^14) and n_layers by 255, and vocab_size and
+    ; max_seq are 32-bit, so the largest term (one KV cache) is below 2^56 bytes.
+    ; An arena the machine cannot provide fails in sys_mmap_anon (-4).
     ; First pass: compute exact aligned offsets (stored temporarily as relative offsets!)
     xor     rbp, rbp                    ; running offset = 0
 
@@ -390,7 +422,7 @@ model_init:
     vmovss  xmm0, [rbx + CTX_ROPE_THETA]
     call    init_rope_freqs
 
-%if FAST_Q8
+%if PREFILL_BATCHED
     ; Batched-prefill activation buffers (PREFILL_BATCH_MAX tokens), separate
     ; allocation; on failure CTX_BB_X stays 0 and prefill runs per token.
     mov     qword [rbx + CTX_BB_X], 0
@@ -456,6 +488,13 @@ model_init:
     call    sys_munmap
     mov     rax, -4
     jmp     .ret
+.err_shape:
+    mov     [rel g_model_err], rax
+    mov     rdi, r15
+    mov     rsi, r14
+    call    sys_munmap
+    mov     rax, -5
+    jmp     .ret
 .err_bad_hdr:
     mov     rdi, r15
     mov     rsi, r14
@@ -481,6 +520,225 @@ model_init:
     pop     rbp
     pop     rbx
     ret
+
+; ----------------------------------------------------------------------------
+; const char *model_check(const void *base, uint64 size)
+; rdi = mapped .asmbin (magic and version already checked), rsi = file size.
+; Returns 0 if the engine supports the header's shape and every tensor and
+; tokenizer table lies inside the file, else a NUL-terminated "error: ...\n"
+; line (model_init then returns -5 and main prints it). All arithmetic is
+; 64-bit. Offsets and lengths read from the file are never added before they
+; are checked: a length is compared with what is left after its offset.
+; ----------------------------------------------------------------------------
+model_check:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r14, rsi                    ; file size
+
+    lea     rax, [rel me_trunc]
+    cmp     [rdi + HDR_FILE_SIZE], r14
+    ja      .mc_ret
+    mov     edx, [rdi + HDR_FLAGS]
+    ; Output projection: a file with off_lm_head set stores its own LM head,
+    ; which this engine cannot use; with off_lm_head 0 the embedding matrix is
+    ; the LM head and the tied flag must say so.
+    lea     rax, [rel me_untied]
+    cmp     qword [rdi + HDR_OFF_LM_HEAD], 0
+    jne     .mc_ret
+    lea     rax, [rel me_nohead]
+    test    edx, HDR_FLAG_TIED_EMB
+    jz      .mc_ret
+    lea     rax, [rel me_qknorm]
+    test    edx, HDR_FLAG_QK_NORM
+    jz      .mc_ret
+    lea     rax, [rel me_ht]
+    cmp     dword [rdi + HDR_HT_MASK], MODEL_HT_MASK
+    jne     .mc_ret
+    ; dim, hidden_dim, n_layers, n_heads, n_kv_heads, head_dim, vocab, max_seq
+    lea     rax, [rel me_zero]
+    xor     ecx, ecx
+.mc_zero:
+    cmp     dword [rdi + HDR_DIM + rcx*4], 0
+    je      .mc_ret
+    inc     ecx
+    cmp     ecx, 8
+    jb      .mc_zero
+
+    mov     r9d, [rdi + HDR_DIM]
+    mov     r10d, [rdi + HDR_HIDDEN_DIM]
+    mov     r11d, [rdi + HDR_HEAD_DIM]
+    mov     r12d, [rdi + HDR_N_LAYERS]
+    lea     rax, [rel me_layers]
+    cmp     r12, MODEL_MAX_LAYERS
+    ja      .mc_ret
+    lea     rax, [rel me_mul32]
+    test    r9d, 31
+    jnz     .mc_ret
+    test    r10d, 31
+    jnz     .mc_ret
+    lea     rax, [rel me_hd]
+    test    r11d, 31
+    jnz     .mc_ret
+    mov     eax, [rdi + HDR_N_HEADS]
+    xor     edx, edx
+    div     dword [rdi + HDR_N_KV_HEADS]
+    lea     rax, [rel me_gqa]
+    test    edx, edx
+    jnz     .mc_ret
+    mov     ebx, [rdi + HDR_N_HEADS]
+    imul    rbx, r11                    ; q_dim (64-bit)
+    mov     r13d, [rdi + HDR_N_KV_HEADS]
+    imul    r13, r11                    ; kv_dim
+    lea     rax, [rel me_maxk]
+    cmp     r9, MODEL_MAX_K
+    ja      .mc_ret
+    cmp     r10, MODEL_MAX_K
+    ja      .mc_ret
+    cmp     rbx, MODEL_MAX_K
+    ja      .mc_ret
+    lea     rax, [rel me_vocab]
+    mov     edx, [rdi + HDR_VOCAB_SIZE]
+    cmp     edx, TOK_THINK_END
+    jbe     .mc_ret
+    cmp     [rdi + HDR_EOS_1], edx
+    jae     .mc_ret
+    cmp     [rdi + HDR_EOS_2], edx
+    jae     .mc_ret
+
+    ; scale shift: v2 or the fp16 flag -> 4, else 3 (as model_init)
+    mov     ecx, 3
+    cmp     dword [rdi + HDR_VERSION], ASMBIN_VERSION_V2
+    je      .mc_sh4
+    test    dword [rdi + HDR_FLAGS], HDR_FLAG_FP16_SCALES
+    jz      .mc_sh
+.mc_sh4:
+    mov     ecx, 4
+.mc_sh:
+    ; one layer, same pointer walk as transformer_forward (every factor is at
+    ; most MODEL_MAX_K + MODEL_MAX_K/8, so the sum stays below 2^33)
+    mov     r8, r9
+    shr     r8, cl
+    add     r8, r9                      ; r8 = row_stride(dim)
+    lea     rax, [r9 + r11]
+    shl     rax, 3                      ; 4 norms: (2*dim + 2*head_dim) * 4
+    ALIGN64 rax
+    mov     rdx, rbx
+    imul    rdx, r8
+    add     rax, rdx                    ; q_proj
+    ALIGN64 rax
+    mov     rdx, r13
+    imul    rdx, r8
+    add     rax, rdx                    ; k_proj
+    ALIGN64 rax
+    add     rax, rdx                    ; v_proj
+    ALIGN64 rax
+    mov     rdx, rbx
+    shr     rdx, cl
+    add     rdx, rbx
+    imul    rdx, r9
+    add     rax, rdx                    ; o_proj [dim, q_dim]
+    ALIGN64 rax
+    mov     rdx, r10
+    imul    rdx, r8
+    add     rax, rdx                    ; gate_proj
+    ALIGN64 rax
+    add     rax, rdx                    ; up_proj
+    ALIGN64 rax
+    mov     rdx, r10
+    shr     rdx, cl
+    add     rdx, r10
+    imul    rdx, r9
+    add     rax, rdx                    ; down_proj [dim, hidden_dim]
+    cmp     rax, [rdi + HDR_LAYER_STRIDE]
+    lea     rax, [rel me_stride]
+    ja      .mc_ret
+
+    ; every section inside the file: off <= size && len <= size - off
+    mov     r15, r14                    ; .mc_in bound = file size
+    lea     rax, [rel me_range]
+    xor     esi, esi
+    mov     rdx, [rdi + HDR_OFF_LAYERS]
+    call    .mc_in                      ; rcx = size - off_layers
+    mov     rax, rcx
+    xor     edx, edx
+    div     r12                         ; room per layer (n_layers != 0)
+    cmp     [rdi + HDR_LAYER_STRIDE], rax
+    lea     rax, [rel me_range]
+    ja      .mc_ret
+    mov     esi, [rdi + HDR_VOCAB_SIZE]
+    imul    rsi, r8                     ; vocab * row_stride(dim) < 2^32 * 2^15
+    mov     rdx, [rdi + HDR_OFF_EMBED]
+    call    .mc_in
+    lea     rsi, [r9 * 4]
+    mov     rdx, [rdi + HDR_OFF_FINAL_NORM]
+    call    .mc_in
+
+    ; Tokenizer section: its fixed header first, then the four tables the
+    ; header points to (offsets relative to the section start), bounded by
+    ; what is left of the file after the section start.
+    lea     rax, [rel me_tokhdr]
+    mov     esi, TOK_HEADER_BYTES
+    mov     rdx, [rdi + HDR_OFF_TOKENIZER]
+    call    .mc_in
+    mov     r15, rcx                    ; .mc_in bound = size - off_tokenizer
+    lea     r12, [rdi + rdx]            ; tok_base
+    lea     rax, [rel me_tok]
+    mov     esi, TOK_B2T_BYTES
+    mov     rdx, [r12 + TOKH_OFF_B2T]
+    call    .mc_in
+    mov     esi, TOK_HT_BYTES
+    mov     rdx, [r12 + TOKH_OFF_HT]
+    call    .mc_in
+    mov     ebx, [rdi + HDR_VOCAB_SIZE]
+    lea     rsi, [rbx*4 + 4]            ; uint32 tok_offsets[vocab + 1]
+    mov     rdx, [r12 + TOKH_OFF_OFFSETS]
+    call    .mc_in
+    lea     r13, [r12 + rdx]            ; tok_offsets
+    xor     esi, esi
+    mov     rdx, [r12 + TOKH_OFF_BYTES]
+    call    .mc_in                      ; rcx = room for tok_bytes
+    ; tok_offsets must not descend, and the last one (the length of
+    ; tok_bytes) must fit: then every token's bytes lie inside the file
+    lea     rax, [rel me_tokoffs]
+    mov     edx, [r13]
+    xor     esi, esi
+.mc_offs:
+    inc     rsi
+    mov     r8d, [r13 + rsi*4]
+    cmp     r8d, edx
+    jb      .mc_ret
+    mov     edx, r8d
+    cmp     rsi, rbx
+    jb      .mc_offs
+    cmp     rdx, rcx
+    ja      .mc_ret
+    xor     eax, eax
+.mc_ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; rdx = offset, rsi = length, r15 = bound, rax = error message. Returns with
+; rcx = bound - offset if offset <= bound and length <= bound - offset;
+; otherwise drops its return address and leaves model_check through .mc_ret
+; with rax unchanged.
+.mc_in:
+    cmp     rdx, r15
+    ja      .mc_out
+    mov     rcx, r15
+    sub     rcx, rdx
+    cmp     rsi, rcx
+    ja      .mc_out
+    ret
+.mc_out:
+    add     rsp, 8
+    jmp     .mc_ret
 
 ; ----------------------------------------------------------------------------
 ; void model_free(void)
@@ -677,10 +935,21 @@ transformer_forward:
 .kv_copy_lp:
     cmp     r9, r14
     jae     .kv_head_next
+%if SSE2
+    movups  xmm0, [rsi + r9]
+    movups  xmm2, [rsi + r9 + 16]
+    movups  xmm1, [r8 + r9]
+    movups  xmm3, [r8 + r9 + 16]
+    movups  [rdi + r9], xmm0
+    movups  [rdi + r9 + 16], xmm2
+    movups  [rdx + r9], xmm1
+    movups  [rdx + r9 + 16], xmm3
+%else
     vmovups ymm0, [rsi + r9]
     vmovups ymm1, [r8 + r9]
     vmovups [rdi + r9], ymm0
     vmovups [rdx + r9], ymm1
+%endif
     add     r9, 32
     jmp     .kv_copy_lp
 .kv_head_next:
@@ -719,10 +988,21 @@ transformer_forward:
 .kv_copy_lp:
     cmp     r9, rcx
     jae     .kv_copy_done
+%if SSE2
+    movups  xmm0, [rsi + r9]
+    movups  xmm2, [rsi + r9 + 16]
+    movups  xmm1, [r8 + r9]
+    movups  xmm3, [r8 + r9 + 16]
+    movups  [rdi + r9], xmm0
+    movups  [rdi + r9 + 16], xmm2
+    movups  [rdx + r9], xmm1
+    movups  [rdx + r9 + 16], xmm3
+%else
     vmovups ymm0, [rsi + r9]
     vmovups ymm1, [r8 + r9]
     vmovups [rdi + r9], ymm0
     vmovups [rdx + r9], ymm1
+%endif
     add     r9, 32
     jmp     .kv_copy_lp
 .kv_copy_done:
@@ -790,12 +1070,21 @@ transformer_forward:
 
     mov     rcx, [rbx + CTX_HEAD_DIM]
     shl     rcx, 2
+%if SSE2
+    xorps   xmm0, xmm0
+%else
     vxorps  ymm0, ymm0, ymm0
+%endif
     xor     eax, eax
 .zero_att:
     cmp     rax, rcx
     jae     .val_accum
+%if SSE2
+    movups  [r14 + rax], xmm0
+    movups  [r14 + rax + 16], xmm0
+%else
     vmovups [r14 + rax], ymm0
+%endif
     add     rax, 32
     jmp     .zero_att
 
@@ -915,7 +1204,7 @@ transformer_forward:
 ; logits of the last one. Uses transformer_forward_batch in chunks of
 ; g_prefill_batch tokens (bit-identical to the per-token path), or the
 ; per-token transformer_forward when batching is off (g_prefill_batch <= 1),
-; unsupported (FAST_Q8=0, K > PREFILL_MAX_K) or its buffers are missing.
+; unsupported (FAST_Q8=0, SSE2=1, K > PREFILL_MAX_K) or its buffers are missing.
 ; ----------------------------------------------------------------------------
 transformer_prefill:
     push    rbx
@@ -927,7 +1216,7 @@ transformer_prefill:
     mov     r13, rsi                    ; remaining
     mov     r14, rdx                    ; pos
     lea     rbx, [rel g_ctx]
-%if FAST_Q8
+%if PREFILL_BATCHED
     mov     r15d, [rel g_prefill_batch]
     cmp     r15, PREFILL_BATCH_MAX
     jbe     .bsz_ok
@@ -993,7 +1282,7 @@ transformer_prefill:
     pop     rbx
     ret
 
-%if FAST_Q8
+%if PREFILL_BATCHED
 ; ----------------------------------------------------------------------------
 ; Internal: bb_matmul(W rdi, src rsi, src_stride rdx, K rcx, out r8,
 ;                     out_stride r9, M rax)
@@ -1562,12 +1851,21 @@ gqa_attn_range:
     imul    rax, rbp
     mov     r14, [rbx + CTX_BUF_ATT_OUT]
     add     r14, rax
+%if SSE2
+    xorps   xmm0, xmm0
+%else
     vxorps  ymm0, ymm0, ymm0
+%endif
     xor     eax, eax
 .z_lp:
     cmp     rax, rbp
     jae     .v_acc
+%if SSE2
+    movups  [r14 + rax], xmm0
+    movups  [r14 + rax + 16], xmm0
+%else
     vmovups [r14 + rax], ymm0
+%endif
     add     rax, 32
     jmp     .z_lp
 
@@ -1610,6 +1908,26 @@ section .rodata
 align 4
 t_one: dd 1.0
 
+; model_check messages
+me_trunc:  db "error: model file is shorter than its header says (truncated or incomplete copy)", 10, 0
+me_short:  db "error: model file is shorter than the 128-byte .asmbin header", 10, 0
+me_untied: db "error: model stores an untied lm_head (header off_lm_head), which is not supported", 10, 0
+me_nohead: db "error: model header has neither tied embeddings nor an lm_head", 10, 0
+me_qknorm: db "error: model header lacks the QK-norm flag: not a Qwen3 .asmbin", 10, 0
+me_ht:     db "error: tokenizer merge table is not 2^19 slots", 10, 0
+me_zero:   db "error: model header has a zero dimension", 10, 0
+me_layers: db "error: model has more than 255 layers", 10, 0
+me_mul32:  db "error: dim and hidden_dim must be multiples of 32", 10, 0
+me_hd:     db "error: head_dim must be a multiple of 32", 10, 0
+me_gqa:    db "error: n_heads must be a multiple of n_kv_heads", 10, 0
+me_maxk:   db "error: dim, hidden_dim and n_heads*head_dim must be at most 16384", 10, 0
+me_vocab:  db "error: vocab_size is too small for the Qwen3 special tokens", 10, 0
+me_stride: db "error: layer_stride is smaller than one layer's tensors", 10, 0
+me_range:  db "error: a tensor in the model header lies outside the file", 10, 0
+me_tokhdr: db "error: tokenizer section header lies outside the file", 10, 0
+me_tok:    db "error: a tokenizer table lies outside the file", 10, 0
+me_tokoffs: db "error: tokenizer token offsets descend or run past the token bytes", 10, 0
+
 section .data
 align 4
 g_prefill_batch: dd PREFILL_BATCH_MAX   ; prefill chunk size; <= 1 = per token
@@ -1618,4 +1936,5 @@ section .bss
 alignb 64
 g_ctx: resb CTX_SIZE
 alignb 8
+g_model_err: resq 1                    ; message of the last model_init -5
 bb_n:  resq 1                           ; tokens in the current batched forward

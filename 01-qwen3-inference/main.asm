@@ -9,6 +9,7 @@ bits 64
 default rel
 
 %include "constants.inc"
+%include "isa.inc"
 
 extern g_ctx
 extern sys_openat_wr
@@ -31,11 +32,19 @@ extern tp_shutdown
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern model_init
+extern g_model_err
 extern model_free
 extern transformer_forward
 extern transformer_prefill
 extern g_prefill_batch
 extern g_vnni_allow
+
+; CPUID.1:ECX bits the build needs; OSXSAVE(27) and AVX(28) in both builds
+%if AVX1
+CPU_NEED_ECX equ 0x18080200             ; SSSE3(9) | SSE4.1(19) | OSXSAVE(27) | AVX(28)
+%else
+CPU_NEED_ECX equ 0x38001000             ; FMA(12) | OSXSAVE(27) | AVX(28) | F16C(29)
+%endif
 
 section .text
 
@@ -47,12 +56,41 @@ _start:
     lea     r13, [rsp + 8]              ; argv
     and     rsp, -16                    ; 16-byte align stack for all calls
 
+    ; Require the build's instruction sets with YMM state enabled by the OS
+    ;   default: AVX2 + FMA + F16C      AVX1=1: AVX + SSSE3 + SSE4.1
+    xor     eax, eax
+    cpuid
+%if AVX1
+    test    eax, eax                    ; leaf 1 needed
+    jz      .err_cpu
+%else
+    cmp     eax, 7                      ; leaf 7 needed for AVX2
+    jb      .err_cpu
+%endif
+    mov     eax, 1
+    cpuid
+    and     ecx, CPU_NEED_ECX
+    cmp     ecx, CPU_NEED_ECX
+    jne     .err_cpu
+    xor     ecx, ecx
+    xgetbv                              ; XCR0: SSE(1) | AVX(2) state
+    and     eax, 6
+    cmp     eax, 6
+    jne     .err_cpu
+%if AVX1 == 0
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    test    ebx, 0x20                   ; AVX2(5)
+    jz      .err_cpu
+%endif
+
     ; Initialize default CLI options
     mov     qword [rel opt_model], 0
     lea     rax, [rel def_prompt]
     mov     [rel opt_prompt], rax
     mov     qword [rel opt_max_tok], 128
-    mov     qword [rel opt_threads], 32
+    mov     qword [rel opt_threads], 0  ; 0 = auto-detect available CPUs
     mov     qword [rel opt_ctx_len], 2048
     mov     dword [rel opt_think], 0
     mov     dword [rel opt_raw], 0
@@ -113,6 +151,9 @@ _start:
     jae     .usage
     mov     rdi, [r13 + rbx*8]
     call    parse_u64
+    mov     ecx, MAX_GEN_TOKENS         ; capacity of CTX_BUF_GEN
+    cmp     rax, rcx
+    cmova   rax, rcx
     mov     [rel opt_max_tok], rax
     jmp     .arg_next
 
@@ -300,6 +341,7 @@ _start:
     ; Start thread pool
     mov     rdi, [rel opt_threads]
     call    tp_init
+    mov     [rel opt_threads], rax
 
     lea     rbp, [rel g_ctx]
     cmp     dword [rel opt_chat], 0
@@ -531,6 +573,10 @@ _start:
 .err_model:
     mov     edi, 2
     lea     rsi, [rel msg_err_model]
+    cmp     rax, -5                     ; unsupported shape: model_check's own line
+    jne     .err_model_msg
+    mov     rsi, [rel g_model_err]
+.err_model_msg:
     call    write_cstr
     mov     edi, 2
     call    sys_exit_group
@@ -540,6 +586,13 @@ _start:
     lea     rsi, [rel msg_err_prompt]
     call    write_cstr
     mov     edi, 3
+    call    sys_exit_group
+
+.err_cpu:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_cpu]
+    call    write_cstr
+    mov     edi, 4
     call    sys_exit_group
 
 ; ============================================================================
@@ -1002,13 +1055,22 @@ msg_think_on:   db "[mode] think=1", 10, 0
 msg_think_off:  db "[mode] think=0", 10, 0
 msg_err_model:  db "error: failed to load .asmbin model", 10, 0
 msg_err_prompt: db "error: empty prompt", 10, 0
+%if AVX1
+msg_err_cpu:    db "error: CPU lacks AVX, SSSE3 or SSE4.1 support", 10, 0
+%else
+msg_err_cpu:    db "error: CPU lacks AVX2, FMA or F16C support", 10, 0
+%endif
 msg_usage:
+%if AVX1
+    db "asm-llm (pure x86-64 AVX1 Qwen3-0.6B Q8_0, zero libc)", 10
+%else
     db "asm-llm (pure x86-64 AVX2/FMA Qwen3-0.6B Q8_0, zero libc)", 10
+%endif
     db "Usage: asm-llm -m <model.asmbin> [options]", 10
     db "  -m <path>            Path to .asmbin model (required)", 10
     db "  -p <prompt>          Prompt text (default: Hello!)", 10
     db "  -n <max_tokens>      Max generated tokens (default: 128)", 10
-    db "  -t <threads>         Thread count (default: 32)", 10
+    db "  -t <threads>         Thread count (default: auto)", 10
     db "  -c <ctx_len>         Max context / KV cache length (default: 2048)", 10
     db "  --chat               Interactive multi-turn chat (preserves KV-cache)", 10
     db "  --think              Enable Qwen3 <think> reasoning mode", 10

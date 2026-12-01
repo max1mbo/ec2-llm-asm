@@ -14,6 +14,7 @@ default rel
 
 %include "constants.inc"
 %include "os_constants.inc"
+%include "isa.inc"
 
 extern g_ctx
 extern g_mb_magic
@@ -28,6 +29,7 @@ extern g_smp_online_cpus
 extern serial_init
 extern serial_putc
 extern vga_clear
+extern fb_init
 extern vga_set_color
 extern console_write
 extern console_write_cstr
@@ -35,6 +37,8 @@ extern console_readline
 extern timer_init
 extern timer_ns
 extern qemu_shutdown
+extern machine_reboot
+extern check_reboot_key
 
 extern mem_init
 extern smp_init
@@ -66,6 +70,16 @@ extern write_u64
 extern write_f64_2dp
 extern write_hex64_raw
 
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+%endif
+
+; Prefill slice between Ctrl-R / BREAK checks (a multiple of PREFILL_BATCH_MAX)
+%define PREFILL_SLICE 128
+
 section .text
 
 global kernel_main
@@ -91,6 +105,7 @@ kernel_main:
 
     ; 1. Early hardware init: COM1 Serial + Color VGA + PIT/RDTSC Timer
     call    serial_init
+    call    fb_init                     ; UEFI: draw the console on the GOP framebuffer
     mov     dil, VGA_ATTR_GREY
     call    vga_clear
 
@@ -201,7 +216,7 @@ kernel_main:
     ; Platform diagnostics line (visible via EC2 get-console-output)
     call    print_hw_diag
 
-    ; 5. Bind Qwen3-0.6B model zero-copy & allocate KV-cache / scratch arena
+    ; 5. Bind Qwen3 model zero-copy & allocate KV-cache / scratch arena
     mov     rdi, r13                    ; mod_start
     mov     rsi, r15                    ; mod_size
     mov     rdx, [rel opt_ctx_len]      ; max_seq_override
@@ -325,6 +340,13 @@ kernel_main:
     call    str_eq
     test    eax, eax
     jnz     .do_halt
+
+    ; /reboot — hard reset (KBC -> 0xCF9 -> triple fault)
+    mov     rdi, r12
+    lea     rsi, [rel cmd_reboot]
+    call    str_eq
+    test    eax, eax
+    jnz     .do_reboot
 
     ; /clear, /new, /reset — reset multi-turn KV-cache history
     mov     rdi, r12
@@ -458,11 +480,40 @@ kernel_main:
     lea     rsi, [rel cmd_help]
     call    str_eq
     test    eax, eax
-    jz      .run_user_prompt
+    jz      .chk_more
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
     mov     edi, 1
     lea     rsi, [rel msg_repl_help]
+    call    write_cstr
+    jmp     .repl_loop
+
+    ; /more - continue a reply that was cut at max_tokens
+.chk_more:
+    mov     rdi, r12
+    lea     rsi, [rel cmd_more]
+    call    str_eq
+    test    eax, eax
+    jz      .run_user_prompt
+    mov     rax, [rel g_chat_pos]
+    test    rax, rax
+    jz      .more_none
+    cmp     rax, [rel g_trunc_pos]
+    jne     .more_none
+    add     rax, 8
+    lea     rdx, [rel g_ctx]
+    cmp     rax, [rdx + CTX_MAX_SEQ]
+    jae     .more_none
+    mov     dword [rel g_continue], 1
+    xor     edi, edi
+    xor     esi, esi
+    call    run_inference
+    jmp     .repl_loop
+.more_none:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_more_none]
     call    write_cstr
     jmp     .repl_loop
 
@@ -471,6 +522,14 @@ kernel_main:
     xor     esi, esi
     call    run_inference
     jmp     .repl_loop
+
+.do_reboot:
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_reboot]
+    call    write_cstr
+    call    machine_reboot
 
 .do_halt:
     mov     dil, VGA_ATTR_YELLOW
@@ -520,8 +579,48 @@ kernel_main:
     jmp     .fatal_halt
 
 ; ============================================================================
+; void close_trunc_turn(void)
+; If the last reply was cut at max_tokens (KV still holds the open assistant turn),
+; feed <|im_end|>\n so the next user turn lines up. No-op otherwise.
+; Preserves rdi/rsi (run_inference's prompt pointer).
+; ============================================================================
+close_trunc_turn:
+    push    rbx
+    push    rdi                         ; run_inference keeps the user's prompt pointer in rdi
+    push    rsi                         ; (and rsi) across this call: preserve both
+    mov     rax, [rel g_chat_pos]
+    test    rax, rax
+    jz      .ct_ret
+    cmp     rax, [rel g_trunc_pos]
+    jne     .ct_ret
+    mov     qword [rel g_trunc_pos], 0
+    cmp     dword [rel opt_raw], 0      ; raw mode: upstream never writes <|im_end|>, so neither do we
+    jne     .ct_ret
+    lea     rcx, [rax + 2]
+    lea     rdx, [rel g_ctx]
+    cmp     rcx, [rdx + CTX_MAX_SEQ]
+    jae     .ct_ret
+    mov     rbx, rax
+    mov     edi, TOK_IM_END
+    mov     rsi, rbx
+    xor     edx, edx
+    call    transformer_forward
+    inc     rbx
+    mov     edi, TOK_NL
+    mov     rsi, rbx
+    xor     edx, edx
+    call    transformer_forward
+    inc     rbx
+    mov     [rel g_chat_pos], rbx
+.ct_ret:
+    pop     rsi
+    pop     rdi
+    pop     rbx
+    ret
+
+; ============================================================================
 ; void run_inference(const char *prompt in rdi, int show_boot_ttft in esi)
-; Exact same Qwen3-0.6B BPE + prefill + streaming decode loop as Phase 1!
+; Exact same Qwen3 BPE + prefill + streaming decode loop as Phase 1!
 ; ============================================================================
 run_inference:
     push    rbx
@@ -534,6 +633,16 @@ run_inference:
 
     mov     [rel cur_show_ttft], esi
     lea     rbp, [rel g_ctx]
+
+    ; /more: keep decoding from the current KV state, no new prompt
+    cmp     dword [rel g_continue], 0
+    je      .not_continue
+    mov     dword [rel g_continue], 0
+    xor     r12d, r12d                  ; n_prompt = 0
+    jmp     .do_prefill
+.not_continue:
+    ; a previous reply cut at max_tokens is still open in the KV cache: close it now
+    call    close_trunc_turn
 
     ; Build prompt tokens via pure-asm BPE + Qwen3 chat template
     mov     rsi, [rbp + CTX_BUF_PROMPT]
@@ -588,13 +697,28 @@ run_inference:
     mov     r13, [rel g_chat_pos]       ; pos = g_chat_pos
     mov     r14, [rbp + CTX_BUF_PROMPT]
     ; Batched prefill (chunks of g_prefill_batch tokens, bit-identical to the
-    ; per-token path); logits of the last prompt token in CTX_BUF_LOGITS.
-    mov     rdi, r14
+    ; per-token path) in slices of PREFILL_SLICE tokens, so Ctrl-R / BREAK
+    ; still works mid-prefill; logits of the last prompt token in CTX_BUF_LOGITS.
+    xor     ebx, ebx                    ; i = 0
+.prefill_lp:
+    call    check_reboot_key
     mov     rsi, r12
+    sub     rsi, rbx                    ; tokens left
+    jz      .prefill_done
+    cmp     rsi, PREFILL_SLICE
+    jbe     .slice_ok
+    mov     esi, PREFILL_SLICE
+.slice_ok:
+    lea     rdi, [r14 + rbx*4]
     mov     rdx, r13
+    push    rsi
+    sub     rsp, 8
     call    transformer_prefill
-    mov     rbx, r12                    ; i = n_prompt
-    add     r13, r12                    ; pos = g_chat_pos + n_prompt
+    add     rsp, 8
+    pop     rsi
+    add     rbx, rsi
+    add     r13, rsi
+    jmp     .prefill_lp
 
 .prefill_done:
     call    timer_ns
@@ -619,6 +743,7 @@ run_inference:
     xor     r15d, r15d                  ; n_gen = 0
     mov     rbx, [rel opt_max_tok]
 .decode_lp:
+    call    check_reboot_key            ; Ctrl-R / BREAK works mid-generation
     cmp     r15, rbx
     jae     .decode_done
     cmp     r14, [rbp + CTX_EOS_1]
@@ -663,15 +788,24 @@ run_inference:
     jne     .reset_chat_after
 
     ; If decode stopped at max_tokens, feed the last emitted token into KV-cache
+    mov     qword [rel g_trunc_pos], 0
     cmp     dword [rsp], 0
     je      .close_eot
     cmp     r13, [rbp + CTX_MAX_SEQ]
     jae     .save_chat_pos
     mov     rdi, r14
     mov     rsi, r13
-    xor     edx, edx                    ; compute_logits = 0
+    mov     edx, 1                      ; compute_logits = 1 so /more can sample the next token
     call    transformer_forward
     inc     r13
+    ; Leave the assistant turn OPEN: /more continues it, any other input closes it first
+    mov     [rel g_trunc_pos], r13
+    mov     dil, VGA_ATTR_YELLOW
+    call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel msg_cut_hint]
+    call    write_cstr
+    jmp     .save_chat_pos
 
 .close_eot:
     ; Feed <|im_end|> (151645) and \n (198) so next turn's <|im_start|>user\n aligns exact
@@ -913,7 +1047,11 @@ print_boot_banner:
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
     mov     edi, 1
-    lea     rsi, [rel ban_title]
+    lea     rsi, [rel ban_title_pre]
+    call    write_cstr
+    call    print_model_name
+    mov     edi, 1
+    lea     rsi, [rel ban_title_post]
     call    write_cstr
 
     mov     dil, VGA_ATTR_CYAN
@@ -1007,8 +1145,9 @@ print_boot_banner:
     call    write_cstr
     mov     dil, VGA_ATTR_WHITE
     call    vga_set_color
+    call    print_model_name
     mov     edi, 1
-    lea     rsi, [rel ban_qwen]
+    lea     rsi, [rel ban_q8]
     call    write_cstr
     mov     rax, [rel g_mod_size]
     add     rax, 524288
@@ -1023,6 +1162,13 @@ print_boot_banner:
     call    write_hex64_raw
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
+    mov     edi, 1
+    lea     rsi, [rel ban_mod_lyr]
+    call    write_cstr
+    lea     rax, [rel g_ctx]
+    mov     edi, 1
+    mov     rsi, [rax + CTX_N_LAYERS]
+    call    write_u64
     mov     edi, 1
     lea     rsi, [rel ban_mod_ctx]
     call    write_cstr
@@ -1042,6 +1188,93 @@ print_boot_banner:
 
     mov     dil, VGA_ATTR_GREY
     call    vga_set_color
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; print_model_name — emit "Qwen3-<size>B" from the loaded .asmbin header.
+; .asmbin has no GGUF general.name / general.size_label, so the size label is
+; computed from vocab, dim, n_layers, head/KV dims and the Q8_0 Qwen3 layout
+; (tied embeddings, QK-Norm, SwiGLU) and rounded to tenths of a billion.
+; ----------------------------------------------------------------------------
+print_model_name:
+    push    rbx
+    push    r12
+    sub     rsp, 8                      ; 16-byte align + 3-byte print buf
+
+    lea     rbx, [rel g_ctx]
+
+    ; P_emb = vocab * dim (tied: no separate LM head)
+    mov     rax, [rbx + CTX_VOCAB_SIZE]
+    imul    rax, [rbx + CTX_DIM]
+
+    ; per layer: Q+O + K+V + SwiGLU + 2x RMSNorm + q_norm/k_norm
+    mov     rcx, [rbx + CTX_DIM]
+    imul    rcx, [rbx + CTX_Q_DIM]
+    add     rcx, rcx                    ; Q proj + O proj
+
+    mov     rdx, [rbx + CTX_DIM]
+    imul    rdx, [rbx + CTX_KV_DIM]
+    add     rdx, rdx                    ; K proj + V proj
+    add     rcx, rdx
+
+    mov     rdx, [rbx + CTX_DIM]
+    imul    rdx, [rbx + CTX_HIDDEN_DIM]
+    lea     rdx, [rdx + rdx*2]          ; 3 * dim * hidden (gate/up/down)
+    add     rcx, rdx
+
+    mov     rdx, [rbx + CTX_DIM]
+    add     rdx, rdx                    ; attn + mlp RMSNorm
+    add     rcx, rdx
+
+    mov     rdx, [rbx + CTX_HEAD_DIM]
+    add     rdx, rdx                    ; q_norm + k_norm
+    add     rcx, rdx
+
+    imul    rcx, [rbx + CTX_N_LAYERS]
+    add     rax, rcx
+    add     rax, [rbx + CTX_DIM]        ; final RMSNorm
+
+    ; tenths of a billion, rounded: (P + 50_000_000) / 100_000_000
+    mov     rcx, 100000000
+    add     rax, 50000000
+    xor     edx, edx
+    div     rcx
+    mov     r12, rax                    ; tenths
+
+    mov     edi, 1
+    lea     rsi, [rel ban_qwen3]
+    call    write_cstr
+
+    mov     rax, r12
+    xor     edx, edx
+    mov     ecx, 10
+    div     ecx                         ; rax = integer B, edx = tenths digit
+    mov     r12d, edx
+
+    mov     edi, 1
+    mov     rsi, rax
+    call    write_u64
+
+    test    r12d, r12d
+    jz      .unit
+    mov     byte [rsp], '.'
+    mov     eax, r12d
+    add     al, '0'
+    mov     [rsp + 1], al
+    mov     byte [rsp + 2], 0
+    mov     edi, 1
+    mov     rsi, rsp
+    call    write_cstr
+.unit:
+    mov     byte [rsp], 'B'
+    mov     byte [rsp + 1], 0
+    mov     edi, 1
+    mov     rsi, rsp
+    call    write_cstr
+
+    add     rsp, 8
+    pop     r12
     pop     rbx
     ret
 
@@ -1617,9 +1850,16 @@ d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
 
 ban_line:       db "==============================================================================", 10, 0
-ban_title:      db "  asm-llm OS v2.0 | Bare-Metal Qwen3-0.6B in 100% Pure x86-64 Assembly", 10, 0
+ban_title_pre:  db "  asm-llm OS v2.0 | Bare-Metal ", 0
+ban_title_post: db " in 100% Pure x86-64 Assembly", 10, 0
 ban_cpu:        db "  CPU   : ", 0
+%if AVX1
+ban_avx_tsc:    db " (AVX1, ", 0
+%elif SSE2
+ban_avx_tsc:    db " (SSE2, ", 0
+%else
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
+%endif
 ban_mhz_nl:     db " MHz)", 10, 0
 ban_smp:        db "  SMP   : ", 0
 ban_smp_tail:   db " x86-64 cores online (APIC INIT-SIPI-SIPI, lock-free)", 10, 0
@@ -1627,18 +1867,24 @@ ban_ram:        db "  RAM   : ", 0
 ban_ram_mid:    db " MiB | Arena: ", 0
 ban_boot_lbl:   db " MiB | Boot: ", 0
 ban_model:      db "  Model : ", 0
-ban_qwen:       db "Qwen3-0.6B Q8_0 (", 0
+ban_qwen3:      db "Qwen3-", 0
+ban_q8:         db " Q8_0 (", 0
 ban_mod_at:     db " MiB @ 0x", 0
-ban_mod_ctx:    db ", 28L, ctx=", 0
+ban_mod_lyr:    db ", ", 0
+ban_mod_ctx:    db "L, ctx=", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /vnni 0|1, /batch 0|32, /halt, /help)", 10, 0
+msg_repl_help:  db "Interactive Bare-Metal Chat (/more, /clear, /think, /nothink, /bench, /vnni 0|1, /batch 0|32, /halt, /reboot, /help)", 10
+                db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
+msg_cut_hint:   db "[cut at max_tokens - type /more to continue this reply]", 10, 0
+msg_more_none:  db "[chat] nothing to continue (only a reply cut at max_tokens, as the last turn)", 10, 0
 msg_ctx_full:   db "[chat] context full, resetting KV-cache", 10, 0
 msg_think_on:   db "[mode] think=1 (Qwen3 reasoning enabled)", 10, 0
 msg_think_off:  db "[mode] think=0 (direct answer mode)", 10, 0
 msg_poweroff:   db "Powering off bare-metal VM...", 10, 0
+msg_reboot:     db "Rebooting...", 10, 0
 
 msg_nl:         db 10, 0
 msg_comma:      db ","
@@ -1661,6 +1907,7 @@ def_cpu_brand:  db "x86-64 Processor", 0
 bench_prompt:   db "Explain how a CPU cache works in 3 concise sentences.", 0
 
 cmd_halt:       db "/halt", 0
+cmd_reboot:     db "/reboot", 0
 cmd_quit:       db "/quit", 0
 cmd_exit:       db "exit", 0
 cmd_clear:      db "/clear", 0
@@ -1679,6 +1926,7 @@ cmd_think:      db "/think", 0
 cmd_nothink:    db "/nothink", 0
 cmd_bench:      db "/bench", 0
 cmd_help:       db "/help", 0
+cmd_more:       db "/more", 0
 
 key_prompt:       db "prompt", 0
 key_max_tokens:   db "max_tokens", 0
@@ -1703,7 +1951,13 @@ key_topp:         db "topp", 0
 key_seed:         db "seed", 0
 key_single_turn:  db "single_turn", 0
 
+%if AVX1
+msg_err_avx2:   db "[FATAL] CPU lacks AVX+SSSE3+SSE4.1+XSAVE (use QEMU -cpu host)", 10, 0
+%elif SSE2
+msg_err_avx2:   db "[FATAL] CPU lacks SSE2/FXSR (not an x86-64 CPU?)", 10, 0
+%else
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
+%endif
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
 msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
@@ -1721,6 +1975,8 @@ g_mod_end:        resq 1
 g_mod_size:       resq 1
 g_active_cores:   resq 1
 g_chat_pos:       resq 1
+g_trunc_pos:      resq 1
+g_continue:       resd 1
 
 opt_max_tok:      resq 1
 opt_ctx_len:      resq 1

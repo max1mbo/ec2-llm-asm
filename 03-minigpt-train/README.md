@@ -1,8 +1,8 @@
-# Phase 3: From-Scratch Mini-GPT Training & Inference in a 32 KB Pure x86-64 ELF
+# Phase 3: From-Scratch Mini-GPT Training & Inference in a 33 KB Pure x86-64 ELF
 
 A complete Transformer training and autoregressive inference engine written in **100% pure x86-64 NASM assembly**. **Zero Python, zero C, zero libc, zero libm, and zero runtime dependencies** are needed to train a language model from scratch and generate text from it.
 
-- **32,752 bytes (`32.0 KiB`)** stripped static Linux x86-64 ELF (`.text` = 27,954 B, `.rodata` = 4,173 B, `.bss` = 173,568 B `NOBITS`, zero dynamic libraries).
+- **33,872 bytes (`33.1 KiB`)** stripped static Linux x86-64 ELF (`.text` = 28,945 B, `.rodata` = 4,299 B, `.bss` = 173,568 B `NOBITS`, zero dynamic libraries).
 - **Modern Llama/GPT FP32 architecture:** auto-discovered character vocabulary, pre-norm RMSNorm, split-half RoPE (FP64-precomputed cos/sin tables), Causal Multi-Head Self-Attention, SwiGLU MLP, untied `tok_emb` and `lm_head`, and numerically stable Cross-Entropy Loss.
 - **Hand-written `6x16` AVX2+FMA FP32 SGEMM:** 12 YMM accumulators, zero stack traffic in the inner `k`-loop, supporting `NN`, `TN`, and `NT` layouts with disjoint tile parallelism over our zero-libc `clone()` + `futex()` thread pool (**bit-exact** across `1T..24T`).
 - **Full analytical backward pass + decoupled AdamW:** verified per-tensor against PyTorch CPU across all **21 parameter tensors** (`worst max_abs_diff = 3.35e-8`, `min cosine_sim = 1.0000000000`), global L2 gradient clipping, linear warmup + cosine LR decay, and `.gptckpt` binary checkpoints.
@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinys
   -o data/tinyshakespeare.txt
 ```
 
-### 2. Build & Inspect the 32 KB Binary
+### 2. Build & Inspect the 33 KB Binary
 
 From the repository root:
 
@@ -47,7 +47,7 @@ make train-check
 Expected ELF inspection output:
 
 ```text
--rwxr-xr-x 1 user user 32752 build/asm-gpt-train
+-rwxr-xr-x 1 user user 33872 build/asm-gpt-train
 build/asm-gpt-train: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, stripped
 There is no dynamic section in this file.
 ```
@@ -156,14 +156,14 @@ Captured from a real PTY (exact 80x24 cells, rendered via a single buffered `wri
 | `--heads <int>` | `6` | Attention heads (`H`, must divide `D`) |
 | `--hidden <int>` | `512` | SwiGLU MLP intermediate width (`FF`) |
 | `--batch <int>` | `16` | Batch size (`B`) |
-| `--seq <int>` | `128` | Context / sequence length (`T`) |
+| `--seq <int>` | `128` | Context length (`T`). Each split used for training or validation needs at least `T + 1` bytes. |
 | `--steps <int>` | `1500` | Total optimization steps |
 | `--lr <float>` | `0.001` | Peak learning rate (linear warmup + cosine decay to 10%) |
 | `--wd <float>` | `0.1` | Decoupled AdamW weight decay (2D matrices only, 0.0 on 1D norms) |
 | `--grad-clip <float>` | `1.0` | Global L2 gradient norm clipping threshold (`0` disables) |
 | `--warmup <int>` | `min(100, steps/10)` | Linear LR warmup steps |
 | `--seed <uint>` | `42` | Deterministic PRNG seed (`xorshift64*` + Box-Muller init) |
-| `-t <int>` | `16` | Worker thread count |
+| `-t <int>` | `auto` | Worker thread count (defaults to `min(16, max(1, avail_cpus - 1))` via `sched_getaffinity`) |
 | `--tui` / `--plain` | auto | Force live 80x24 Braille TUI or plain stdout logs (`ioctl` auto-detects TTY) |
 | `--log-every <int>` | `50` | Plain-mode logging interval |
 | `--eval-every <int>` | `100` | Validation evaluation interval (`0` disables) |

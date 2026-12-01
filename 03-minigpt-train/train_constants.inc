@@ -138,8 +138,7 @@
 %define TRN_LOFF_WUP        584             ; u64 (= 2*D + 4*D*D + FF*D)
 %define TRN_LOFF_WDOWN      592             ; u64 (= 2*D + 4*D*D + 2*FF*D)
 
-; Dataset mmap & train/val encoded token arrays
-%define TRN_DATA_MMAP       600             ; void*
+; Encoded dataset and its train/validation split
 %define TRN_DATA_SIZE       608             ; u64 (raw file bytes)
 %define TRN_TOK_IDS         616             ; u8* (encoded dataset, same len as DATA_SIZE)
 %define TRN_TRAIN_LEN       624             ; u64 (90% split)
@@ -156,3 +155,13 @@
 %define TRN_BYTE_TO_ID      928             ; u8[256]
 
 %define TRN_SIZE            1216            ; total struct size (64B multiple)
+
+; Resolve a byte using the v1 vocabulary tables in g_trn (rbx).
+; 0xFF denotes an unknown byte only when it falls outside the vocabulary.
+%macro BYTE_TO_TOKEN 2                  ; output r32, input index r64
+    movzx   %1, byte [rbx + TRN_BYTE_TO_ID + %2]
+    cmp     %1, [rbx + TRN_VOCAB]
+    jb      %%known
+    xor     %1, %1                      ; unknown bytes use token zero
+%%known:
+%endmacro

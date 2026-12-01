@@ -13,6 +13,12 @@ bits 64
 default rel
 
 %include "os_constants.inc"
+%ifndef SSE2
+%define SSE2 0
+%endif
+%if SSE2
+%include "sse2_compat.inc"
+%endif
 
 extern _kernel_end
 extern console_write
@@ -264,6 +270,22 @@ sys_mmap_anon:
     shr     r8, 20
     mov     [rel g_arena_used_mb], r8
 
+%if SSE2
+    ; SSE2 zeroing (64 bytes per iteration; rax is 64B aligned, rcx is 64B mult)
+    pxor    xmm0, xmm0
+    mov     r8, rax
+    mov     r9, rcx
+.zero_lp:
+    test    r9, r9
+    jz      .zero_done
+    movdqa  [r8], xmm0
+    movdqa  [r8 + 16], xmm0
+    movdqa  [r8 + 32], xmm0
+    movdqa  [r8 + 48], xmm0
+    add     r8, 64
+    sub     r9, 64
+    jmp     .zero_lp
+%else
     ; Fast AVX2 zeroing (64 bytes per iteration; rax is 64B aligned, rcx is 64B mult)
     vxorps  ymm0, ymm0, ymm0
     mov     r8, rax
@@ -276,8 +298,11 @@ sys_mmap_anon:
     add     r8, 64
     sub     r9, 64
     jmp     .zero_lp
+%endif
 .zero_done:
+%if !SSE2
     vzeroupper
+%endif
     ret
 
 .oom:
@@ -532,6 +557,9 @@ d_ten:      dq 10.0
 d_tenth:    dq 0.1
 d_100:      dq 100.0
 d_half:     dq 0.5
+%if SSE2
+align 16
+%endif
 d_signbit:  dq 0x8000000000000000, 0
 hex_digits: db "0123456789ABCDEF"
 

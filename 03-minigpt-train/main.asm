@@ -96,7 +96,7 @@ _start:
     mov     qword [rel opt_dump_debug], 0
     lea     rax, [rel def_prompt]
     mov     [rel opt_prompt], rax
-    mov     qword [rel opt_threads], 16
+    mov     qword [rel opt_threads], 0  ; 0 = auto-detect available CPUs
     mov     qword [rel opt_eval_every], 100
     mov     qword [rel opt_eval_batches], 20
     mov     qword [rel opt_log_every], 50
@@ -236,6 +236,27 @@ _start:
     jmp     .arg_lp
 
 .args_done:
+    ; Kernels need D, head_dim and FF on a positive 16-float boundary, and H dividing D
+    mov     rax, [rbp + TRN_DIM]
+    test    rax, rax
+    jz      .err_shape
+    test    al, 15
+    jnz     .err_shape
+    mov     rcx, [rbp + TRN_HEADS]
+    test    rcx, rcx
+    jz      .err_shape
+    xor     edx, edx
+    div     rcx
+    test    rdx, rdx
+    jnz     .err_shape
+    test    al, 15
+    jnz     .err_shape
+    mov     rax, [rbp + TRN_HIDDEN]
+    test    rax, rax
+    jz      .err_shape
+    test    al, 15
+    jnz     .err_shape
+
     ; Set RNG seed (must be non-zero for xorshift64*)
     mov     rax, [rel opt_seed]
     test    rax, rax
@@ -262,6 +283,7 @@ _start:
     ; Initialize thread pool
     mov     rdi, [rel opt_threads]
     call    tp_init
+    mov     [rel opt_threads], rax
 
     ; ========================================================================
     ; SAMPLE-ONLY MODE (--load <ckpt> --sample-only [--prompt "..."])
@@ -333,6 +355,18 @@ _start:
     call    gpt_init_weights
 
 .ready_train:
+    ; sample_batch reads T + 1 tokens from the start of a split, so each split it samples must hold them
+    mov     rax, [rbp + TRN_SEQ]
+    cmp     [rbp + TRN_TRAIN_LEN], rax
+    jbe     .err_data_short
+    cmp     qword [rel opt_eval_every], 0
+    je      .data_len_ok
+    cmp     qword [rel opt_dump_debug], 0
+    jne     .data_len_ok
+    cmp     [rbp + TRN_VAL_LEN], rax
+    jbe     .err_data_short
+.data_len_ok:
+
     ; Decide whether live ANSI TUI is active:
     ;   --dump-debug -> always plain
     ;   --tui        -> force TUI on
@@ -700,6 +734,13 @@ _start:
     mov     edi, 3
     call    sys_exit_group
 
+.err_data_short:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_data_short]
+    call    write_cstr
+    mov     edi, 3
+    call    sys_exit_group
+
 .err_ckpt:
     mov     edi, 2
     lea     rsi, [rel msg_err_ckpt]
@@ -719,6 +760,13 @@ _start:
     lea     rsi, [rel msg_err_oom]
     call    write_cstr
     mov     edi, 6
+    call    sys_exit_group
+
+.err_shape:
+    mov     edi, 2
+    lea     rsi, [rel msg_err_shape]
+    call    write_cstr
+    mov     edi, 7
     call    sys_exit_group
 
 ; ============================================================================
@@ -760,7 +808,6 @@ load_dataset:
     test    r15, r15
     js      .err
 
-    mov     [rbx + TRN_DATA_MMAP], r15
     mov     [rbx + TRN_DATA_SIZE], r14
 
     test    r12d, r12d
@@ -816,7 +863,7 @@ load_dataset:
     mov     rdi, r14
     call    sys_mmap_anon
     test    rax, rax
-    js      .err
+    js      .release_source
     mov     [rbx + TRN_TOK_IDS], rax
 
     xor     rcx, rcx
@@ -824,11 +871,7 @@ load_dataset:
     cmp     rcx, r14
     jae     .split
     movzx   edx, byte [r15 + rcx]
-    movzx   edx, byte [rbx + TRN_BYTE_TO_ID + rdx]
-    cmp     dl, 0xFF
-    jne     .enc_st
-    xor     edx, edx
-.enc_st:
+    BYTE_TO_TOKEN edx, rdx
     mov     [rax + rcx], dl
     inc     rcx
     jmp     .enc_lp
@@ -846,6 +889,12 @@ load_dataset:
     mov     [rbx + TRN_VAL_LEN], rcx
 
     xor     eax, eax
+.release_source:
+    mov     r12, rax                    ; preserve import result across munmap
+    mov     rdi, r15
+    mov     rsi, r14
+    call    sys_munmap
+    mov     rax, r12
     jmp     .ret
 .err_close:
     mov     rdi, r13
@@ -883,12 +932,10 @@ sample_batch:
     mov     r13, [rbx + TRN_VAL_LEN]
 .src_ok:
     mov     r14, [rbx + TRN_SEQ]        ; T
-    sub     r13, r14
-    dec     r13                         ; max_start = len - T - 1
-    cmp     r13, 1
-    jge     .ms_ok
-    mov     r13, 1
-.ms_ok:
+    test    r14, r14
+    jz      _start.err_data
+    sub     r13, r14                    ; number of legal starts = len - T
+    jbe     _start.err_data             ; need T inputs and one more target byte
     mov     r8,  [rbx + TRN_BUF_BATCH_X]
     mov     r9,  [rbx + TRN_BUF_BATCH_Y]
     xor     r15d, r15d                  ; b = 0
@@ -898,7 +945,7 @@ sample_batch:
     mov     rdi, rbp
     call    rng_next_u64
     xor     edx, edx
-    div     r13                         ; rdx = start in [0, max_start)
+    div     r13                         ; rdx = start in [0, len - T)
     lea     rsi, [r12 + rdx]            ; src ptr
     xor     ecx, ecx
 .t_lp:
@@ -1854,9 +1901,11 @@ msg_close_nl:      db ")", 10, 0
 
 msg_err_need_load: db "error: --sample-only requires --load <ckpt>", 10, 0
 msg_err_data:      db "error: failed to load dataset", 10, 0
+msg_err_data_short: db "error: dataset too short for --seq (the train and val splits need seq + 1 bytes each)", 10, 0
 msg_err_ckpt:      db "error: failed to load checkpoint", 10, 0
 msg_err_save:      db "error: failed to save checkpoint", 10, 0
 msg_err_oom:       db "error: mmap arena allocation failed", 10, 0
+msg_err_shape:     db "error: --dim, --hidden and head_dim must be multiples of 16, and --heads must divide --dim", 10, 0
 
 msg_usage:
     db "asm-gpt-train (100% pure x86-64 AVX2/FMA Mini-GPT trainer & sampler, zero libc)", 10
@@ -1875,7 +1924,7 @@ msg_usage:
     db "  --grad-clip <float>   Global L2 gradient clip (default: 1.0)", 10
     db "  --warmup <N>          Warmup steps (default: min(100, steps/10))", 10
     db "  --seed <uint>         PRNG seed (default: 42)", 10
-    db "  -t <threads>          CPU thread count (default: 16)", 10
+    db "  -t <threads>          CPU thread count (default: auto)", 10
     db "  --eval-every <K>      Val loss eval interval (default: 100)", 10
     db "  --eval-batches <K>    Val eval batch count (default: 20)", 10
     db "  --log-every <K>       Step log interval (default: 50)", 10
