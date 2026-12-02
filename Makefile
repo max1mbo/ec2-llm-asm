@@ -121,10 +121,12 @@ OS_OBJS := \
 	$(OS_BUILD)/virtio_net.o \
 	$(OS_BUILD)/ena.o \
 	$(OS_BUILD)/net.o \
+	$(OS_BUILD)/http.o \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
 	$(OS_BUILD)/tokenizer.o \
+	$(OS_BUILD)/pretok.o \
 	$(OS_BUILD)/transformer.o \
 	$(OS_BUILD)/ctxshift.o
 
@@ -203,6 +205,9 @@ $(OS_BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/isa.inc $(FA
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/pretok.o: $(SHARED_DIR)/pretok.asm $(SHARED_DIR)/unicode.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/ctxshift.o: $(SHARED_DIR)/ctxshift.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)

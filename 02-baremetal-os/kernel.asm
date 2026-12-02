@@ -97,6 +97,11 @@ extern write_hex64_raw
 section .text
 
 global kernel_main
+global model_name
+global pick_next_token
+global opt_think
+global opt_temp
+extern http_serve
 
 extern g_boot_proto
 extern g_acpi_src
@@ -352,6 +357,15 @@ kernel_main:
     jne     .no_net_chat
     call    net_init
 .no_net_chat:
+
+    ; net=http: an OpenAI-compatible API instead of the REPL (http.asm)
+    cmp     dword [rel g_net_mode], 3
+    jne     .no_http
+    call    net_init
+    test    eax, eax
+    jnz     .err_net
+    jmp     http_serve
+.no_http:
 
     ; 7. Batch mode (if prompt= was supplied via kernel cmdline)
     cmp     dword [rel opt_has_prompt], 0
@@ -1625,17 +1639,28 @@ print_boot_banner:
 ; (tied embeddings, QK-Norm, SwiGLU) and rounded to tenths of a billion.
 ; ----------------------------------------------------------------------------
 print_model_name:
+    sub     rsp, 40                     ; name buffer, 16-byte aligned
+    mov     rdi, rsp
+    call    model_name
+    mov     edi, 1
+    mov     rsi, rsp
+    call    write_cstr
+    add     rsp, 40
+    ret
+
+; void model_name(char *buf rdi): the same name as a C string (<= 24 bytes);
+; also the model id of the HTTP API (http.asm).
+model_name:
     push    rbx
     push    r12
-    sub     rsp, 8                      ; 16-byte align + 3-byte print buf
-
+    push    r13
+    mov     r13, rdi                    ; output cursor
     lea     rbx, [rel g_ctx]
 %ifdef QWEN35
     cmp     qword [rbx + CTX_TPL_THINK_NL], 0
     je      .not_q35
-    mov     edi, 1
     lea     rsi, [rel ban_qwen35]
-    call    write_cstr
+    call    .put
     jmp     .done_name
 .not_q35:
 %endif
@@ -1678,40 +1703,57 @@ print_model_name:
     div     rcx
     mov     r12, rax                    ; tenths
 
-    mov     edi, 1
     lea     rsi, [rel ban_qwen3]
-    call    write_cstr
+    call    .put
 
     mov     rax, r12
     xor     edx, edx
     mov     ecx, 10
     div     ecx                         ; rax = integer B, edx = tenths digit
     mov     r12d, edx
-
-    mov     edi, 1
-    mov     rsi, rax
-    call    write_u64
+    ; integer part (no leading zeros; at most 3 digits for these models)
+    xor     ecx, ecx
+    mov     r8d, 10
+.digits:
+    xor     edx, edx
+    div     r8
+    add     dl, '0'
+    push    rdx
+    inc     ecx
+    test    rax, rax
+    jnz     .digits
+.pop_digit:
+    pop     rax
+    mov     [r13], al
+    inc     r13
+    dec     ecx
+    jnz     .pop_digit
 
     test    r12d, r12d
     jz      .unit
-    mov     byte [rsp], '.'
-    mov     eax, r12d
-    add     al, '0'
-    mov     [rsp + 1], al
-    mov     byte [rsp + 2], 0
-    mov     edi, 1
-    mov     rsi, rsp
-    call    write_cstr
+    mov     byte [r13], '.'
+    lea     eax, [r12d + '0']
+    mov     [r13 + 1], al
+    add     r13, 2
 .unit:
-    mov     byte [rsp], 'B'
-    mov     byte [rsp + 1], 0
-    mov     edi, 1
-    mov     rsi, rsp
-    call    write_cstr
+    mov     byte [r13], 'B'
+    inc     r13
 .done_name:
-    add     rsp, 8
+    mov     byte [r13], 0
+    pop     r13
     pop     r12
     pop     rbx
+    ret
+; copy the C string rsi to the cursor r13 (without the NUL)
+.put:
+    mov     al, [rsi]
+    test    al, al
+    jz      .put_ret
+    mov     [r13], al
+    inc     rsi
+    inc     r13
+    jmp     .put
+.put_ret:
     ret
 
 ; ============================================================================
@@ -2070,8 +2112,16 @@ parse_cmdline:
     lea     rsi, [rel val_chat]
     call    str_eq
     test    eax, eax
-    jz      .tok_lp
+    jz      .net_not_chat
     mov     dword [rel g_net_mode], 2
+    jmp     .tok_lp
+.net_not_chat:
+    lea     rdi, [rel cmd_val_buf]
+    lea     rsi, [rel val_http]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    mov     dword [rel g_net_mode], 3
     jmp     .tok_lp
 
 .chk_ip:
@@ -2463,6 +2513,7 @@ key_ip:           db "ip", 0
 key_port:         db "port", 0
 val_echo:         db "echo", 0
 val_chat:         db "chat", 0
+val_http:         db "http", 0
 msg_echo_ready:   db "[net] echo server ready (model-free mode)", 10, 0
 msg_err_net:      db "[FATAL] network init failed (net=echo)", 10, 0
 key_print_tokens: db "print_tokens", 0

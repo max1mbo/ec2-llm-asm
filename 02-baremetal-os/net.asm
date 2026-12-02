@@ -15,7 +15,8 @@
 ;         retransmission on an exponential RTO, FIN in both directions.
 ;
 ; Modes (g_net_mode): 1 = echo (received bytes are sent back),
-;                     2 = chat (TCP is a second console of the REPL).
+;                     2 = chat (TCP is a second console of the REPL),
+;                     3 = http (http.asm: an OpenAI-compatible API).
 ; ============================================================================
 
 bits 64
@@ -67,6 +68,8 @@ global tcp_getc
 global tcp_write
 global tcp_take_new_conn
 global tcp_is_open
+global tcp_read
+global tcp_close
 global net_greet
 global g_net_mode
 global g_net_ip
@@ -525,7 +528,17 @@ tcp_input:
     je      .wnd
     cmp     dword [rel tcb_state], TCP_LAST_ACK
     jne     .wnd
-    call    tcb_reset                   ; closed
+    ; our FIN is acked: closed. A FIN riding on this segment (we closed first)
+    ; gets its ACK before the reset, or the peer would keep resending it.
+    test    ebx, F_FIN
+    jz      .closed
+    mov     eax, r8d
+    add     eax, [rsp + 8]
+    inc     eax
+    mov     [rel rcv_nxt], eax
+    call    send_ack
+.closed:
+    call    tcb_reset
     jmp     .ret
 .wnd:
     mov     [rel snd_wnd], r10d
@@ -560,9 +573,15 @@ tcp_input:
     jz      .out
     mov     eax, r8d
     add     eax, [rsp + 8]
-    cmp     dword [rel tcb_state], TCP_ESTAB
-    jne     .out
     cmp     eax, [rel rcv_nxt]
+    jne     .out
+    cmp     dword [rel tcb_state], TCP_LAST_ACK
+    jne     .fin_estab
+    inc     dword [rel rcv_nxt]         ; we closed first: just ACK the peer's FIN
+    mov     qword [rsp + 16], 1
+    jmp     .out
+.fin_estab:
+    cmp     dword [rel tcb_state], TCP_ESTAB
     jne     .out
     inc     dword [rel rcv_nxt]         ; FIN consumes one sequence number
     mov     dword [rel tcb_state], TCP_CLOSE_WAIT
@@ -917,6 +936,50 @@ tcp_getc:
     ret
 .none:
     mov     eax, -1
+    ret
+
+; uint64 tcp_read(void *buf rdi, uint64 max rsi) -> rax = bytes taken from the
+; receive ring (0 when empty)
+tcp_read:
+    mov     eax, [rel r_count]
+    cmp     rax, rsi
+    jbe     .n
+    mov     rax, rsi
+.n:
+    mov     r8, rax                     ; n
+    mov     ecx, [rel r_head]
+    lea     rdx, [rel rbuf]
+    xor     r9d, r9d
+.lp:
+    cmp     r9, r8
+    jae     .done
+    mov     r10b, [rdx + rcx]
+    mov     [rdi + r9], r10b
+    inc     r9
+    inc     ecx
+    and     ecx, RBUF_SIZE - 1
+    jmp     .lp
+.done:
+    mov     [rel r_head], ecx
+    sub     [rel r_count], r8d
+    mov     rax, r8
+    ret
+
+; void tcp_close(void): active close - FIN after the queued data. The
+; connection returns to LISTEN when the FIN is acked (no TIME_WAIT: one
+; connection at a time, and the peer's next connection uses a new port).
+tcp_close:
+    cmp     dword [rel tcb_state], TCP_ESTAB
+    je      .fin
+    cmp     dword [rel tcb_state], TCP_CLOSE_WAIT
+    jne     .ret
+.fin:
+    mov     byte [rel fin_pending], 1
+    cmp     dword [rel in_poll], 0
+    jne     .ret
+    call    tcp_output
+    call    net_poll
+.ret:
     ret
 
 ; int tcp_is_open(void) -> eax = 1 while a connection is established

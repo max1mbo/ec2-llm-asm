@@ -211,7 +211,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `logits=0\|1` | `0` | qwen35 kernel only: print the top-5 logits (`LG id:f32bits`) of every sampled token |
 | `batch=N` | `32` | Prefill chunk size (`0`/`1` = token by token); batched prefill is bit-identical |
 | `x2apic=0\|1` | `0` | Force x2APIC (MSR) mode on all cores (testing; auto-detected otherwise) |
-| `net=echo\|chat` | off | TCP/IP: `echo` = model-free TCP echo server (no model module needed); `chat` = the REPL also serves one TCP client (input + mirrored output) |
+| `net=echo\|chat\|http` | off | TCP/IP: `echo` = model-free TCP echo server (no model module needed); `chat` = the REPL also serves one TCP client (input + mirrored output); `http` = OpenAI-compatible API instead of the REPL (`http.asm`: `POST /v1/chat/completions` with SSE streaming, `GET /v1/models`; the KV cache is reused across requests for the common prompt prefix) |
 | `ip=a.b.c.d` | none | Static IPv4 address (required with `net=`) |
 | `port=N` | `7777` | TCP port |
 
