@@ -13,6 +13,9 @@
 #   ec2/ec2.sh net-plan    pick subnet + private IP, security group open to
 #                          this machine's public IP /32 only (TCP PORT, ICMP)
 #   NET=1 ec2/ec2.sh launch   ... with that private IP, a public IP and the SG
+#   NET=1 DHCP=1 ec2/ec2.sh launch   ... an image without ip= (DHCP): any address
+#   USERDATA="ctx=8192 threads=2" ec2/ec2.sh launch   ... options for a kernel
+#                          booted with userdata=1 (read from IMDSv2 at boot)
 #   ec2/ec2.sh console     COM1 output via get-console-output (passive)
 #   ec2/ec2.sh serial      interactive EC2 Serial Console (SSH to COM1; ~. to quit)
 #   ec2/ec2.sh status      instance state + status checks
@@ -26,7 +29,8 @@
 # Env: AWS_PROFILE (default: default), AWS_REGION (default: profile region),
 #      IMG (default: build/asm-llm-os.img), MODEL (for model-upload),
 #      INSTANCE_TYPE (default: m7i-flex.large),
-#      BOOT_MODE (uefi | legacy-bios, default: uefi), NET (0|1), PORT (7777)
+#      BOOT_MODE (uefi | legacy-bios, default: uefi), NET (0|1), DHCP (0|1),
+#      USERDATA (kernel options), PORT (7777)
 # ============================================================================
 set -euo pipefail
 
@@ -40,6 +44,8 @@ IMG="${IMG:-$ROOT/build/asm-llm-os.img}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-m7i-flex.large}"   # Free Tier eligible; c7a.* needs a paid plan
 BOOT_MODE="${BOOT_MODE:-uefi}"
 NET="${NET:-0}"
+DHCP="${DHCP:-0}"
+USERDATA="${USERDATA:-}"
 PORT="${PORT:-7777}"
 STATE="$ROOT/build/ec2.env"
 TAG_KEY=Project
@@ -171,7 +177,12 @@ cmd_launch() {
     if [[ "$NET" == 1 ]]; then
         [[ -n "${NET_IP:-}" && -n "${NET_SG:-}" ]] || die "run net-plan first"
         nic="DeviceIndex=0,SubnetId=$NET_SUBNET,PrivateIpAddress=$NET_IP,AssociatePublicIpAddress=true,Groups=$NET_SG"
-        log "launching $INSTANCE_TYPE from $AMI_ID: ip $NET_IP + public IP, sg $NET_SG ..."
+        if [[ "$DHCP" == 1 ]]; then
+            nic="DeviceIndex=0,SubnetId=$NET_SUBNET,AssociatePublicIpAddress=true,Groups=$NET_SG"
+            log "launching $INSTANCE_TYPE from $AMI_ID: DHCP address + public IP, sg $NET_SG ..."
+        else
+            log "launching $INSTANCE_TYPE from $AMI_ID: ip $NET_IP + public IP, sg $NET_SG ..."
+        fi
     else
         log "launching $INSTANCE_TYPE from $AMI_ID in $subnet (no public IP, no key pair) ..."
     fi
@@ -179,6 +190,13 @@ cmd_launch() {
     if [[ -n "${MODEL_SNAPSHOT_ID:-}" ]]; then
         log "model volume from $MODEL_SNAPSHOT_ID"
         bdm=(--block-device-mappings "DeviceName=/dev/sdf,Ebs={SnapshotId=$MODEL_SNAPSHOT_ID,VolumeType=gp3,DeleteOnTermination=true}")
+    fi
+    # IMDS stays off unless the kernel reads user-data (IMDSv2 only, 1 hop)
+    local meta=(--metadata-options HttpTokens=required,HttpEndpoint=disabled)
+    if [[ -n "$USERDATA" ]]; then
+        log "user-data: $USERDATA"
+        meta=(--metadata-options HttpTokens=required,HttpEndpoint=enabled,HttpPutResponseHopLimit=1
+              --user-data "$USERDATA")
     fi
     local iid
     iid=$(aws ec2 run-instances \
@@ -188,7 +206,7 @@ cmd_launch() {
         --count 1 \
         --network-interfaces "$nic" \
         --instance-initiated-shutdown-behavior terminate \
-        --metadata-options HttpTokens=required,HttpEndpoint=disabled \
+        "${meta[@]}" \
         --tag-specifications "ResourceType=instance,Tags=[{Key=$TAG_KEY,Value=$TAG_VAL},{Key=Name,Value=asm-llm-os}]" \
                              "ResourceType=volume,Tags=[{Key=$TAG_KEY,Value=$TAG_VAL},{Key=Name,Value=asm-llm-os}]" \
         --query 'Instances[0].InstanceId' --output text)

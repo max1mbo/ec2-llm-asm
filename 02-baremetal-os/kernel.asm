@@ -103,6 +103,8 @@ global opt_think
 global opt_temp
 extern http_serve
 extern nvme_load_model
+extern imds_userdata
+extern net_listen
 
 extern g_boot_proto
 extern g_acpi_src
@@ -187,12 +189,22 @@ kernel_main:
     call    parse_cmdline
 .no_cmdline:
 
-    ; net=echo: model-free TCP echo server (no SMP, no model module needed)
-    cmp     dword [rel g_net_mode], 1
-    jne     .not_echo
+    ; Network first (any net= mode): DHCP when there is no ip=, then with
+    ; userdata=1 the EC2 user-data, parsed like the cmdline - before the model
+    ; is loaded, so ctx= / threads= from user-data still apply.
+    cmp     dword [rel g_net_mode], 0
+    je      .net_early_done
     call    net_init
     test    eax, eax
     jnz     .err_net
+    cmp     dword [rel opt_userdata], 0
+    je      .net_early_done
+    call    apply_userdata
+.net_early_done:
+
+    ; net=echo: model-free TCP echo server (no SMP, no model module needed)
+    cmp     dword [rel g_net_mode], 1
+    jne     .not_echo
     mov     edi, 1
     lea     rsi, [rel msg_echo_ready]
     call    write_cstr
@@ -1867,6 +1879,62 @@ read_cpu_brand:
 ;   selftest=0|1 (UEFI boots: RAM / heap tests above 4 GiB)
 %endif
 ; ============================================================================
+; ----------------------------------------------------------------------------
+; apply_userdata: EC2 user-data (imds.asm) parsed as more cmdline options.
+; Whitespace (CR/LF/TAB) becomes spaces; ip= there is ignored (the address
+; is already in use); port= takes effect (net_listen).
+; ----------------------------------------------------------------------------
+apply_userdata:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    lea     rdi, [rel g_cmdline_buf]
+    mov     esi, CMDLINE_BUF_SIZE
+    call    imds_userdata
+    test    rax, rax
+    js      .no_imds
+    jz      .empty
+    lea     rbx, [rel g_cmdline_buf]
+    xor     ecx, ecx
+.ws:
+    mov     al, [rbx + rcx]
+    test    al, al
+    jz      .ws_done
+    cmp     al, ' '
+    jae     .ws_next
+    mov     byte [rbx + rcx], ' '
+.ws_next:
+    inc     ecx
+    jmp     .ws
+.ws_done:
+    mov     edi, 1
+    lea     rsi, [rel msg_ud]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel g_cmdline_buf]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    mov     r12d, [rel g_net_ip]
+    call    parse_cmdline
+    mov     [rel g_net_ip], r12d
+    call    net_listen
+    jmp     .ret
+.empty:
+    lea     rsi, [rel msg_ud_none]
+    jmp     .say
+.no_imds:
+    lea     rsi, [rel msg_ud_noimds]
+.say:
+    mov     edi, 1
+    call    write_cstr
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
 parse_cmdline:
     push    rbx
     push    r12
@@ -2121,7 +2189,7 @@ parse_cmdline:
     lea     rsi, [rel key_net]
     call    str_eq
     test    eax, eax
-    jz      .chk_ip
+    jz      .chk_userdata
     lea     rdi, [rel cmd_val_buf]
     lea     rsi, [rel val_echo]
     call    str_eq
@@ -2144,6 +2212,17 @@ parse_cmdline:
     test    eax, eax
     jz      .tok_lp
     mov     dword [rel g_net_mode], 3
+    jmp     .tok_lp
+
+.chk_userdata:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_userdata]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ip
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel opt_userdata], eax
     jmp     .tok_lp
 
 .chk_ip:
@@ -2532,12 +2611,16 @@ key_batch:        db "batch", 0
 key_vnni:         db "vnni", 0
 key_net:          db "net", 0
 key_ip:           db "ip", 0
+key_userdata:     db "userdata", 0
+msg_ud:           db "[imds] user-data: ", 0
+msg_ud_none:      db "[imds] no user-data", 10, 0
+msg_ud_noimds:    db "[imds] no instance metadata service (user-data skipped)", 10, 0
 key_port:         db "port", 0
 val_echo:         db "echo", 0
 val_chat:         db "chat", 0
 val_http:         db "http", 0
 msg_echo_ready:   db "[net] echo server ready (model-free mode)", 10, 0
-msg_err_net:      db "[FATAL] network init failed (net=echo)", 10, 0
+msg_err_net:      db "[FATAL] network init failed (no NIC, or no DHCP reply without ip=)", 10, 0
 key_print_tokens: db "print_tokens", 0
 %ifdef QWEN35
 key_taps:         db "taps", 0
@@ -2613,6 +2696,7 @@ opt_taps:         resd 1
 opt_logits:       resd 1
 %endif
 opt_has_prompt:   resd 1
+opt_userdata:     resd 1
 cur_show_ttft:    resd 1
 
 tm_boot_ready:    resq 1

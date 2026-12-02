@@ -212,7 +212,8 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `batch=N` | `32` | Prefill chunk size (`0`/`1` = token by token); batched prefill is bit-identical |
 | `x2apic=0\|1` | `0` | Force x2APIC (MSR) mode on all cores (testing; auto-detected otherwise) |
 | `net=echo\|chat\|http` | off | TCP/IP: `echo` = model-free TCP echo server (no model module needed); `chat` = the REPL also serves one TCP client (input + mirrored output); `http` = OpenAI-compatible API instead of the REPL (`http.asm`: `POST /v1/chat/completions` with SSE streaming, `GET /v1/models`; the KV cache is reused across requests for the common prompt prefix) |
-| `ip=a.b.c.d` | none | Static IPv4 address (required with `net=`) |
+| `ip=a.b.c.d` | DHCP | Static IPv4 address; without it the address comes from DHCP (the reply's source MAC is the gateway) |
+| `userdata=1` | off | With `net=`: read EC2 user-data over IMDSv2 at boot (`imds.asm`) and parse it as more cmdline options, before the model is loaded (`ctx=`, `threads=`, ... apply; `ip=` is ignored) |
 | `port=N` | `7777` | TCP port |
 
 Both `key="a b"` and GRUB's re-quoted `"key=a b"` forms are accepted.

@@ -2,13 +2,17 @@
 ; os/net.asm — Minimal polled network stack: Ethernet / ARP / IPv4 / ICMP / TCP
 ;
 ; Single NIC (virtio-net in QEMU, ENA on EC2 Nitro) behind function pointers,
-; static IPv4 address (cmdline ip=), one TCP server port (port=, default
-; 7777) and ONE connection at a time. Everything is polled: net_poll() is
+; IPv4 address from the cmdline (ip=) or, without it, from DHCP; one TCP
+; server port (port=, default 7777) and ONE connection at a time, which can
+; also be an outgoing one (tcp_connect: imds.asm reads EC2 user-data). Everything is polled: net_poll() is
 ; called from the console input loop and from every console write.
 ;
 ;   ARP:  replies to requests for our IP (no resolver: replies go to the
 ;         source MAC of the received frame, which on EC2 is the VPC router)
 ;   IPv4: no options sent, fragments dropped, DF set
+;   UDP:  DHCP client only (DISCOVER / OFFER / REQUEST / ACK, no renewal: an
+;         EC2 private address belongs to the interface for its lifetime). The
+;         reply's source MAC (the VPC router) is the gateway for tcp_connect.
 ;   ICMP: echo reply
 ;   TCP:  passive open, MSS option, fixed window = free buffer space,
 ;         in-order receive only (out-of-order -> dup ACK), go-back-N
@@ -30,6 +34,7 @@ default rel
 %define TCP_ESTAB       3
 %define TCP_CLOSE_WAIT  4               ; peer sent FIN; ours not sent yet
 %define TCP_LAST_ACK    5               ; our FIN sent, waiting for its ACK
+%define TCP_SYN_SENT    6               ; tcp_connect: our SYN sent
 
 %define F_FIN 0x01
 %define F_SYN 0x02
@@ -75,11 +80,17 @@ global g_net_mode
 global g_net_ip
 global g_net_port
 global g_net_up
+global tcp_connect
+global tcp_state
+global net_listen
 
 ; ----------------------------------------------------------------------------
 ; int net_init(void) -> 0 ok, -1 no usable NIC
 ; ----------------------------------------------------------------------------
 net_init:
+    xor     eax, eax
+    cmp     dword [rel g_net_up], 0
+    jne     .done_already               ; brought up earlier (boot order)
     push    rbx
     lea     rsi, [rel msg_probe]
     call    log_str
@@ -114,16 +125,14 @@ net_init:
     mov     ax, [rsi + 4]
     mov     [rdi + 4], ax
 
-    mov     eax, [rel g_net_port]
-    test    eax, eax
-    jnz     .port_ok
-    mov     eax, 7777
-    mov     [rel g_net_port], eax
-.port_ok:
-    xchg    al, ah
-    mov     [rel port_be], ax
-    mov     dword [rel tcb_state], TCP_LISTEN
+    call    net_listen
     mov     dword [rel g_net_up], 1
+    cmp     dword [rel g_net_ip], 0
+    jne     .have_ip
+    call    dhcp_run                    ; no ip= on the cmdline
+    test    eax, eax
+    jnz     .fail_dhcp
+.have_ip:
 
     ; "[net] nic=virtio mac=52:54:00:12:34:56 ip=10.0.2.15 tcp=7777"
     lea     rsi, [rel msg_nic]
@@ -173,6 +182,32 @@ net_init:
     call    pci_dump
     mov     eax, -1
     pop     rbx
+    ret
+.fail_dhcp:
+    mov     dword [rel g_net_up], 0
+    lea     rsi, [rel msg_nodhcp]
+    call    log_str
+    mov     eax, -1
+    pop     rbx
+.done_already:
+    ret
+
+; void net_listen(void): the TCP server port (port=, default 7777), LISTEN
+net_listen:
+    mov     eax, [rel g_net_port]
+    test    eax, eax
+    jnz     .port_ok
+    mov     eax, 7777
+    mov     [rel g_net_port], eax
+.port_ok:
+    xchg    al, ah
+    mov     [rel port_be], ax
+    mov     dword [rel tcb_state], TCP_LISTEN
+    ret
+
+; int tcp_state(void) -> eax = TCP_* state (1 LISTEN, 3 ESTAB, 4 CLOSE_WAIT ...)
+tcp_state:
+    mov     eax, [rel tcb_state]
     ret
 
 ; ----------------------------------------------------------------------------
@@ -284,7 +319,12 @@ ip_input:
     jne     .ret
     mov     edx, [r9 + 16]
     cmp     edx, [rel g_net_ip]
+    je      .for_us
+    cmp     byte [rel dhcp_active], 0   ; DHCP replies: broadcast or to the
+    je      .ret                        ; offered address (any dst while active)
+    cmp     byte [r9 + 9], 17
     jne     .ret
+.for_us:
     lea     rdx, [r9 + rax]             ; payload
     sub     ecx, eax                    ; payload length
     movzx   eax, byte [r9 + 9]
@@ -293,6 +333,22 @@ ip_input:
     je      icmp_input
     cmp     eax, 6
     je      tcp_input
+    cmp     eax, 17
+    je      udp_input
+.ret:
+    ret
+
+; udp_input(frame rdi, ip rsi, payload rdx, plen ecx): DHCP replies only
+udp_input:
+    cmp     ecx, 8
+    jb      .ret
+    cmp     byte [rel dhcp_active], 0
+    je      .ret
+    cmp     word [rdx + 2], 0x4400      ; dst port 68 (big-endian)
+    jne     .ret
+    lea     rsi, [rdx + 8]
+    sub     ecx, 8
+    jmp     dhcp_input
 .ret:
     ret
 
@@ -469,6 +525,28 @@ tcp_input:
     call    tcb_reset
     jmp     .ret
 .no_rst:
+    cmp     dword [rel tcb_state], TCP_SYN_SENT
+    jne     .not_syn_sent
+    ; tcp_connect: wait for SYN+ACK acking our SYN
+    mov     eax, ebx
+    and     eax, F_SYN | F_ACK
+    cmp     eax, F_SYN | F_ACK
+    jne     .ret
+    mov     eax, [rel iss]
+    inc     eax
+    cmp     r9d, eax
+    jne     .ret
+    mov     [rel snd_una], eax
+    mov     [rel snd_nxt], eax
+    mov     [rel snd_wnd], r10d
+    lea     eax, [r8d + 1]
+    mov     [rel rcv_nxt], eax
+    mov     dword [rel tcb_state], TCP_ESTAB
+    mov     qword [rel rto_deadline], 0
+    mov     dword [rel retries], 0
+    call    send_ack
+    jmp     .ret
+.not_syn_sent:
     cmp     dword [rel tcb_state], TCP_SYN_RCVD
     jne     .ack_proc
     test    ebx, F_ACK
@@ -682,6 +760,13 @@ send_ack:
     xor     ecx, ecx
     jmp     send_segment
 
+send_syn:
+    mov     edi, F_SYN
+    mov     esi, [rel iss]
+    xor     edx, edx
+    xor     ecx, ecx
+    jmp     send_segment
+
 send_synack:
     mov     edi, F_SYN | F_ACK
     mov     esi, [rel iss]
@@ -826,6 +911,8 @@ tcp_timer:
 .rto_ok:
     mov     [rel rto_ns], rax
     call    rto_arm
+    cmp     dword [rel tcb_state], TCP_SYN_SENT
+    je      send_syn
     cmp     dword [rel tcb_state], TCP_SYN_RCVD
     jne     .gbn
     jmp     send_synack
@@ -1039,6 +1126,280 @@ tcp_write:
     pop     rbx
     ret
 
+; int tcp_connect(ip edi (network order), port esi, local port edx) -> eax =
+; 0 once established, -1 (busy, refused, 2 s timeout). Frames go to the
+; gateway MAC learned from DHCP. While it lasts the server port is not
+; listening; net_listen() restores it after the connection is closed.
+tcp_connect:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    cmp     dword [rel tcb_state], TCP_LISTEN
+    jne     .fail
+    mov     [rel tcb_rip], edi
+    mov     eax, esi
+    xchg    al, ah
+    mov     [rel tcb_rport], ax
+    mov     eax, edx
+    xchg    al, ah
+    mov     [rel port_be], ax
+    lea     rax, [rel g_gw_mac]
+    mov     ecx, [rax]
+    mov     [rel tcb_rmac], ecx
+    mov     cx, [rax + 4]
+    mov     [rel tcb_rmac + 4], cx
+    xor     eax, eax
+    mov     [rel s_start], eax
+    mov     [rel s_count], eax
+    mov     [rel r_head], eax
+    mov     [rel r_count], eax
+    mov     [rel rcv_nxt], eax
+    mov     [rel snd_wnd], eax
+    mov     [rel retries], eax
+    mov     byte [rel fin_pending], 0
+    mov     byte [rel fin_sent], 0
+    mov     byte [rel fin_acked], 0
+    mov     dword [rel tcb_mss], 536
+    rdtsc
+    mov     [rel iss], eax
+    mov     [rel snd_una], eax
+    mov     [rel snd_nxt], eax
+    mov     dword [rel tcb_state], TCP_SYN_SENT
+    call    send_syn
+    call    rto_arm_init
+    call    timer_ns
+    mov     r12, rax
+    mov     rax, 2000000000
+    add     r12, rax
+.wait:
+    call    net_poll
+    cmp     dword [rel tcb_state], TCP_ESTAB
+    je      .ok
+    cmp     dword [rel tcb_state], TCP_LISTEN
+    je      .fail                       ; reset by the peer
+    call    timer_ns
+    cmp     rax, r12
+    jb      .wait
+    call    tcb_reset
+.fail:
+    mov     eax, -1
+    jmp     .ret
+.ok:
+    xor     eax, eax
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; DHCP client
+; ----------------------------------------------------------------------------
+%define DHCP_DISCOVER   1
+%define DHCP_OFFER      2
+%define DHCP_REQUEST    3
+%define DHCP_ACK        5
+%define DHCP_NAK        6
+; dhcp_state: 1 discovering, 2 offered, 3 requesting, 4 bound
+
+; int dhcp_run(void) -> eax = 0 with g_net_ip and g_gw_mac set, -1 after 4 tries
+dhcp_run:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     byte [rel dhcp_active], 1
+    rdtsc
+    mov     [rel dhcp_xid], eax
+    mov     ebx, 4                      ; attempts
+.try:
+    mov     dword [rel dhcp_state], 1
+    mov     eax, DHCP_DISCOVER
+    call    dhcp_send
+    mov     edi, 2
+    call    dhcp_wait
+    cmp     dword [rel dhcp_state], 2
+    jne     .again
+    mov     dword [rel dhcp_state], 3
+    mov     eax, DHCP_REQUEST
+    call    dhcp_send
+    mov     edi, 4
+    call    dhcp_wait
+    cmp     dword [rel dhcp_state], 4
+    je      .bound
+.again:
+    dec     ebx
+    jnz     .try
+    mov     byte [rel dhcp_active], 0
+    mov     eax, -1
+    jmp     .ret
+.bound:
+    mov     byte [rel dhcp_active], 0
+    mov     eax, [rel dhcp_yiaddr]
+    mov     [rel g_net_ip], eax
+    lea     rsi, [rel msg_dhcp]
+    call    log_str
+    xor     eax, eax
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; dhcp_wait(state edi): poll up to 2 s until dhcp_state == edi
+dhcp_wait:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     ebx, edi
+    call    timer_ns
+    mov     r12, rax
+    mov     rax, 2000000000
+    add     r12, rax
+.lp:
+    call    net_poll
+    cmp     [rel dhcp_state], ebx
+    je      .ret
+    call    timer_ns
+    cmp     rax, r12
+    jb      .lp
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; dhcp_send(message type eax): broadcast DISCOVER / REQUEST (300-byte BOOTP)
+dhcp_send:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     r12d, eax
+    lea     r8, [rel txbuf]
+    mov     rdi, r8
+    mov     ecx, 42 + 300
+    xor     eax, eax
+    rep     stosb
+    mov     dword [r8], 0xFFFFFFFF      ; eth dst: broadcast
+    mov     word [r8 + 4], 0xFFFF
+    call    put_src_mac
+    mov     word [r8 + 12], 0x0008
+    mov     ebx, 20 + 8 + 300
+    mov     edi, 0xFFFFFFFF             ; 255.255.255.255 (src 0.0.0.0: no ip yet)
+    mov     al, 17
+    call    put_ip_hdr
+    mov     word [r8 + 34], 0x4400      ; UDP 68 -> 67, length 308, no checksum
+    mov     word [r8 + 36], 0x4300
+    mov     word [r8 + 38], 0x3401
+    lea     r9, [r8 + 42]               ; BOOTP
+    mov     dword [r9], 0x00060101      ; op 1, htype 1, hlen 6, hops 0
+    mov     eax, [rel dhcp_xid]
+    mov     [r9 + 4], eax
+    mov     word [r9 + 10], 0x0080      ; flags: broadcast reply
+    lea     rax, [rel net_mac]
+    mov     ecx, [rax]
+    mov     [r9 + 28], ecx              ; chaddr
+    mov     cx, [rax + 4]
+    mov     [r9 + 32], cx
+    mov     dword [r9 + 236], 0x63538263 ; magic cookie 99.130.83.99
+    lea     rdi, [r9 + 240]
+    mov     byte [rdi], 53              ; message type
+    mov     byte [rdi + 1], 1
+    mov     [rdi + 2], r12b
+    add     rdi, 3
+    cmp     r12d, DHCP_REQUEST
+    jne     .params
+    mov     byte [rdi], 50              ; requested address
+    mov     byte [rdi + 1], 4
+    mov     eax, [rel dhcp_yiaddr]
+    mov     [rdi + 2], eax
+    mov     byte [rdi + 6], 54          ; server identifier
+    mov     byte [rdi + 7], 4
+    mov     eax, [rel dhcp_server]
+    mov     [rdi + 8], eax
+    add     rdi, 12
+.params:
+    mov     dword [rdi], 0x03010237     ; 55, len 2: subnet mask (1), router (3)
+    mov     byte [rdi + 4], 255         ; end
+    mov     ecx, 42 + 300
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    jmp     tx_frame
+
+; dhcp_input(frame rdi, bootp rsi, len ecx): OFFER / ACK / NAK for our xid
+dhcp_input:
+    cmp     ecx, 240
+    jb      .ret
+    cmp     byte [rsi], 2               ; BOOTREPLY
+    jne     .ret
+    mov     eax, [rel dhcp_xid]
+    cmp     [rsi + 4], eax
+    jne     .ret
+    cmp     dword [rsi + 236], 0x63538263
+    jne     .ret
+    ; options: message type (53), server identifier (54)
+    xor     r10d, r10d                  ; type
+    xor     r11d, r11d                  ; server id
+    lea     r8, [rsi + 240]
+    lea     r9, [rsi + rcx]
+.opt:
+    cmp     r8, r9
+    jae     .opts_done
+    movzx   eax, byte [r8]
+    cmp     eax, 255
+    je      .opts_done
+    test    eax, eax
+    jnz     .opt_len
+    inc     r8                          ; pad
+    jmp     .opt
+.opt_len:
+    lea     rdx, [r8 + 2]
+    cmp     rdx, r9
+    ja      .opts_done
+    movzx   edx, byte [r8 + 1]
+    cmp     eax, 53
+    jne     .opt_54
+    mov     r10b, [r8 + 2]
+.opt_54:
+    cmp     eax, 54
+    jne     .opt_next
+    cmp     edx, 4
+    jne     .opt_next
+    mov     r11d, [r8 + 2]
+.opt_next:
+    lea     r8, [r8 + rdx + 2]
+    jmp     .opt
+.opts_done:
+    cmp     r10d, DHCP_OFFER
+    jne     .not_offer
+    cmp     dword [rel dhcp_state], 1
+    jne     .ret
+    mov     eax, [rsi + 16]             ; yiaddr
+    mov     [rel dhcp_yiaddr], eax
+    mov     [rel dhcp_server], r11d
+    mov     dword [rel dhcp_state], 2
+    jmp     .gw
+.not_offer:
+    cmp     dword [rel dhcp_state], 3
+    jne     .ret
+    cmp     r10d, DHCP_NAK
+    jne     .not_nak
+    mov     dword [rel dhcp_state], 0   ; start over
+    ret
+.not_nak:
+    cmp     r10d, DHCP_ACK
+    jne     .ret
+    mov     eax, [rsi + 16]
+    mov     [rel dhcp_yiaddr], eax
+    mov     dword [rel dhcp_state], 4
+.gw:
+    mov     eax, [rdi + 6]              ; the reply's source MAC = the gateway
+    mov     [rel g_gw_mac], eax
+    mov     ax, [rdi + 10]
+    mov     [rel g_gw_mac + 4], ax
+.ret:
+    ret
+
 ; void net_greet(void): banner + prompt for a new chat client
 net_greet:
     lea     rdi, [rel msg_greet]
@@ -1183,6 +1544,8 @@ msg_mac:    db " mac=", 0
 msg_ip:     db " ip=", 0
 msg_tcp:    db " tcp=", 0
 msg_nonic:  db "[net] no usable NIC found", 10, 0
+msg_nodhcp: db "[net] no DHCP reply (and no ip= on the cmdline)", 10, 0
+msg_dhcp:   db "[net] address from DHCP", 10, 0
 str_virtio: db "virtio", 0
 str_ena:    db "ena", 0
 str_colon:  db ":", 0
@@ -1204,7 +1567,7 @@ nic_rx:         resq 1
 nic_rel:        resq 1
 rto_deadline:   resq 1
 rto_ns:         resq 1
-g_net_mode:     resd 1                  ; 0 off, 1 echo, 2 chat
+g_net_mode:     resd 1                  ; 0 off, 1 echo, 2 chat, 3 http
 g_net_ip:       resd 1                  ; network byte order
 g_net_port:     resd 1
 g_net_up:       resd 1
@@ -1233,3 +1596,9 @@ fin_pending:    resb 1
 fin_sent:       resb 1
 fin_acked:      resb 1
 numbuf:         resb 16
+g_gw_mac:       resb 8                  ; gateway (DHCP server's frame source)
+dhcp_state:     resd 1
+dhcp_xid:       resd 1
+dhcp_yiaddr:    resd 1
+dhcp_server:    resd 1
+dhcp_active:    resb 1

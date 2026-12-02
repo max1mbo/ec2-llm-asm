@@ -233,6 +233,26 @@ disabled again. A volume restored from a snapshot is loaded lazily from S3,
 so the first boot reads at the snapshot's hydration rate, a stopped and
 restarted instance at gp3 speed.
 
+## One AMI, configured per launch (DHCP + user-data)
+
+Without `ip=` the kernel takes its address from the VPC's DHCP; with
+`userdata=1` it reads the instance's user-data from IMDSv2 (PUT token, GET
+`/latest/user-data`) and parses it as further cmdline options before the
+model is loaded. So one image serves any subnet, context or thread count:
+
+```bash
+make os os-disk MODEL=none CMDLINE="net=http userdata=1"     # no ip=, no ctx=
+ec2/ec2.sh upload && ec2/ec2.sh register
+ec2/ec2.sh net-plan                                           # security group
+NET=1 DHCP=1 USERDATA="ctx=8192 threads=2" ec2/ec2.sh launch
+```
+
+`launch` enables the metadata endpoint (IMDSv2 only, hop limit 1) only when
+`USERDATA` is set. In QEMU, slirp can stand in for both: its DHCP server,
+and a stub IMDS reached through `-netdev user,net=169.254.169.0/24,
+host=169.254.169.2,dhcpstart=169.254.169.15,guestfwd=tcp:169.254.169.254:80-cmd:nc
+127.0.0.1 18080`.
+
 ## Local testing
 
 ```bash
@@ -257,7 +277,6 @@ boots with 2 GiB; EC2 boots UEFI.
 
 - Rerun A/B on EC2 with batched prefill, on non-flex instances
   (`c7i.large` / `c7a.large`, paid plan) for stable numbers.
-- Network: DHCP instead of a baked-in IP, several concurrent clients (with
-  batched decode), window scaling, WC mapping of the LLQ BAR, an HTTP
-  endpoint instead of the raw line protocol, authentication / TLS before
-  exposing it beyond a single /32.
+- Network: several concurrent clients (with batched decode), window
+  scaling, WC mapping of the LLQ BAR, authentication / TLS before exposing
+  it beyond a single /32.

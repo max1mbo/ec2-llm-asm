@@ -123,6 +123,7 @@ OS_OBJS := \
 	$(OS_BUILD)/net.o \
 	$(OS_BUILD)/http.o \
 	$(OS_BUILD)/nvme.o \
+	$(OS_BUILD)/imds.o \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
