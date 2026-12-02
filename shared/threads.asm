@@ -56,6 +56,7 @@ section .text
 
 global tp_init
 global tp_shutdown
+global tp_run
 global tp_matmul_q8_0
 %if FAST_Q8
 global tp_gqa_attn
@@ -284,6 +285,8 @@ tp_init:
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
     mov     rcx, [rel tp_K]
+    cmp     rcx, TP_JOB_FN
+    je      .run_fn
 %if FAST_Q8
     test    rcx, rcx
     jz      .run_attn
@@ -291,6 +294,12 @@ tp_init:
     mov     r8,  r14                    ; r0
     mov     r9,  r15                    ; r1
     call    matmul_q8_0_range_any
+    jmp     .job_done
+.run_fn:                                ; tp_run: fn(i0, i1, tid)
+    mov     rdi, r14
+    mov     rsi, r15
+    mov     rdx, r12
+    call    [rel tp_W]
     jmp     .job_done
 %if FAST_Q8
 .run_attn:
@@ -406,6 +415,8 @@ tp_matmul_q8_0:
     mov     rsi, [rel tp_x]
     mov     rdx, [rel tp_out]
     mov     rcx, [rel tp_K]
+    cmp     rcx, TP_JOB_FN
+    je      .main_fn
 %if FAST_Q8
     test    rcx, rcx
     jz      .main_attn
@@ -419,7 +430,13 @@ tp_matmul_q8_0:
     xor     ecx, ecx                    ; h0 = 0
     mov     r8,  rax                    ; h1
     call    gqa_attn_range
+    jmp     .wait_workers
 %endif
+.main_fn:
+    xor     edi, edi                    ; i0 = 0
+    mov     rsi, rax                    ; i1
+    xor     edx, edx                    ; tid 0
+    call    [rel tp_W]
 
 .wait_workers:
     ; Wait for each worker tid = 1 .. n_threads-1 to store new_gen in its cache line
@@ -475,6 +492,44 @@ tp_matmul_q8_0:
     mov     rcx, r8                     ; K
     xor     r8d, r8d                    ; r0 = 0
     jmp     matmul_q8_0_range_any
+
+; ----------------------------------------------------------------------------
+; void tp_run(void (*fn)(uint64 i0, uint64 i1, uint64 tid), uint64 n)
+; rdi = fn, rsi = n: every thread calls fn on its slice [i0, i1) of 0 .. n - 1
+; (the same balanced split as the matmul rows), tid = 0 .. n_threads - 1 (a
+; per-thread scratch index). Returns when all slices are done.
+; ----------------------------------------------------------------------------
+tp_run:
+    mov     rax, [rel tp_n_threads]
+    cmp     rax, 1
+    jle     .run_single
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, rax
+    mov     [rel tp_W], rdi
+    mov     [rel tp_M], rsi
+    mov     qword [rel tp_K], TP_JOB_FN
+    mov     r12d, 1
+    lock xadd dword [rel tp_gen], r12d
+    inc     r12d
+    cmp     dword [rel tp_waiters], 0
+    je      tp_matmul_q8_0.run_main_slice
+    lea     rdi, [rel tp_gen]
+    mov     esi, FUTEX_WAKE_PRIVATE
+    mov     edx, FUTEX_WAKE_ALL
+    xor     r10d, r10d
+    xor     r8d, r8d
+    xor     r9d, r9d
+    mov     eax, SYS_futex
+    syscall
+    jmp     tp_matmul_q8_0.run_main_slice
+.run_single:
+    mov     rax, rdi
+    xor     edi, edi                    ; i0 = 0
+                                        ; rsi = i1 = n
+    xor     edx, edx                    ; tid 0
+    jmp     rax
 
 %if FAST_Q8
 ; ----------------------------------------------------------------------------

@@ -294,10 +294,12 @@
 %define CTX_BB_GU           432         ; [B][2*hidden]      fused gate|up
 %define CTX_BB_COS          440         ; [B][head_dim/2]    RoPE cos per position
 %define CTX_BB_SIN          448         ; [B][head_dim/2]    RoPE sin per position
-%define CTX_SIZE            456
+%define CTX_BB_SCR          456         ; [MAX_THREADS][2][max_seq] attention scores per thread
+%define CTX_SIZE            464
 %endif
 
 ; --- Batched prefill ---
+%define TP_JOB_FN           -1          ; tp_K of a tp_run job: fn(i0, i1, tid)
 %define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
 %define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
 ; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
