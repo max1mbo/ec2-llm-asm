@@ -27,6 +27,7 @@
 %define PROT_READ           1
 %define PROT_RW             3           ; PROT_READ | PROT_WRITE
 %define MAP_PRIVATE         2
+%define MAP_POPULATE        0x8000      ; prefault: no page faults inside timed inference
 %define MAP_PRIV_ANON       0x22        ; MAP_PRIVATE | MAP_ANONYMOUS
 %define CLOCK_MONOTONIC     1
 

@@ -82,7 +82,7 @@ sys_mmap_file:
     mov     rsi, rdi            ; length
     xor     edi, edi            ; addr = NULL
     mov     edx, PROT_READ
-    mov     r10d, MAP_PRIVATE
+    mov     r10d, MAP_PRIVATE | MAP_POPULATE
     xor     r9d, r9d            ; offset = 0
     mov     eax, SYS_mmap
     syscall
