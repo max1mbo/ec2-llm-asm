@@ -1184,6 +1184,7 @@ q8b_prep_slot:
 
 ; VN_ROWPREP r, wreg: biased weights + expanded scales of row r (0|1) for the
 ; 128-byte group at rbx; r9 = offset of its scales from the row start. %3 = 1 for fp16 scales.
+; Scale permutation indices in zmm24 / zmm25 (loaded by VN_GROUP).
 %macro VN_ROWPREP 3
     %assign %%w0 16 + 2*%1
     %assign %%w1 17 + 2*%1
@@ -1196,37 +1197,45 @@ q8b_prep_slot:
   %else
     vmovups xmm31, [%2 + r9]
   %endif
-    vpermps zmm%[%%s0], zmm29, zmm31
-    vpermps zmm%[%%s1], zmm30, zmm31
+    vpermps zmm%[%%s0], zmm24, zmm31
+    vpermps zmm%[%%s1], zmm25, zmm31
 %endmacro
 
 ; VN_GROUP R, T, fp16: one 128-byte K group for an R x T tile; prefetches
 ; the matching part of the next row pair (r8) so its first tile hits cache.
+; A token's data (xq, nc, sx of one 64-byte half) is loaded into registers
+; once (zmm27, zmm26, zmm29) and used by both rows: the kernel is bound by
+; L1 loads, not by the 4 vector ops per vpdpbusd.
 %macro VN_GROUP 3
     prefetcht0 [r8 + rbx*2]
     prefetcht0 [r8 + rbx*2 + 64]
+    vmovdqa32 zmm24, [rel vn_idx_lo]
+    vmovdqa32 zmm25, [rel vn_idx_hi]
     VN_ROWPREP 0, rax, %3
   %if %1 == 2
     VN_ROWPREP 1, r12, %3
   %endif
   %assign %%t 0
   %rep %2
-    %assign %%r 0
-    %rep %1
-      %assign %%h 0
-      %rep 2
+    %assign %%h 0
+    %rep 2
+      %assign %%off %%t*Q8B_XQ_STRIDE + 64*%%h
+      vmovdqa32 zmm27, [r11 + rbx + %%off]
+      vmovdqa32 zmm26, [rbp + rbx + %%off]
+      vmovaps   zmm29, [r10 + rbx + %%off]
+      %assign %%r 0
+      %rep %1
         %assign %%acc 2*(%%r*4 + %%t) + %%h
         %assign %%w   16 + 2*%%r + %%h
         %assign %%s   20 + 2*%%r + %%h
-        %assign %%off %%t*Q8B_XQ_STRIDE + 64*%%h
-        vmovdqa32 zmm24, [rbp + rbx + %%off]
-        vpdpbusd  zmm24, zmm%[%%w], [r11 + rbx + %%off]
+        vmovdqa32 zmm24, zmm26
+        vpdpbusd  zmm24, zmm%[%%w], zmm27
         vcvtdq2ps zmm24, zmm24
-        vmulps    zmm25, zmm%[%%s], [r10 + rbx + %%off]
+        vmulps    zmm25, zmm%[%%s], zmm29
         vfmadd231ps zmm%[%%acc], zmm24, zmm25
-        %assign %%h %%h+1
+        %assign %%r %%r+1
       %endrep
-      %assign %%r %%r+1
+      %assign %%h %%h+1
     %endrep
     %assign %%t %%t+1
   %endrep
@@ -1293,58 +1302,36 @@ align 16
   %endrep
 %endmacro
 
-; VN_TILES R, fp16: all token tiles (4 wide, then a 1..3 wide tail) for the
-; current R rows (rax[, r12]); outputs at rdx (+4 for row 1)
-%macro VN_TILES 2
-    mov     rdi, [rel q8b_n]            ; tokens left
-    lea     r11, [rel q8b_xq]
-    lea     rbp, [rel q8b_nc]
-    lea     r10, [rel q8b_sx]
-    mov     rcx, rdx                    ; &out[tile token 0][row]
-%%tile4:
-    cmp     rdi, 4
-    jb      %%tail
-    VN_TILE %1, 4, %2
-    add     r11, 4*Q8B_XQ_STRIDE
-    add     rbp, 4*Q8B_XQ_STRIDE
-    add     r10, 4*Q8B_XQ_STRIDE
-    lea     rcx, [rcx + r13*4]
-    sub     rdi, 4
-    jmp     %%tile4
-%%tail:
-    test    rdi, rdi
-    jz      %%done
-    VN_TILE %1, 1, %2
-    add     r11, Q8B_XQ_STRIDE
-    add     rbp, Q8B_XQ_STRIDE
-    add     r10, Q8B_XQ_STRIDE
-    add     rcx, r13
-    dec     rdi
-    jmp     %%tail
-%%done:
-%endmacro
-
-; VN_BODY fp16: row-pair loop, then a single-row tail
-%macro VN_BODY 1
+; VN_ROWS T: one T-token tile (r11 / rbp / r10 at its first token) against
+; every row of the range: row pairs, then a single-row tail. Row range and
+; output base of the tile in [rsp] (row r0), [rsp + 8] (rows), [rsp + 16].
+%macro VN_ROWS 1
+    mov     rax, [rsp]
+    mov     rsi, [rsp + 8]
+    mov     rcx, [rsp + 16]
 %%pair:
     cmp     rsi, 2
     jb      %%one
     lea     r12, [rax + r14]
-    VN_TILES 2, %1
+    VN_TILE 2, %1, 1
     lea     rax, [rax + r14*2]
-    add     rdx, 8
+    add     rcx, 8
     sub     rsi, 2
     jmp     %%pair
 %%one:
     test    rsi, rsi
-    jz      .vexit
-    VN_TILES 1, %1
-    jmp     .vexit
+    jz      %%done
+    VN_TILE 1, %1, 1
+%%done:
 %endmacro
 
 ; void matmul_q8_0_vnni_range(const void *W, (unused), float *out,
 ;                             uint64 K, uint64 r0, uint64 r1)
 ; Same contract as matmul_q8_0_batch_range; K % 128 == 0.
+; Loop order: token tiles outside, rows inside. A 4-token tile's xq / nc / sx
+; (12 KB at K = 1024) stays in L1 while the range's rows (a tp chunk, ~100 KB)
+; stream from L2; rows outside made every row pair re-read all tokens' data
+; from L2 (one L2 access per ~5 instructions).
 global matmul_q8_0_vnni_range
 matmul_q8_0_vnni_range:
     push    rbx
@@ -1353,16 +1340,15 @@ matmul_q8_0_vnni_range:
     push    r13
     push    r14
     push    r15
+    sub     rsp, 24                     ; 6 pushes + 24 + ret = 80 (16B aligned)
 
     mov     rsi, r9
-    sub     rsi, r8                     ; rows_left
+    sub     rsi, r8                     ; rows
     jle     .vexit
     lea     rdx, [rdx + r8 * 4]
     mov     r15, rcx                    ; K
     mov     r13, [rel q8b_out_stride]
     vpbroadcastd zmm28, [rel vn_bias]
-    vmovdqa32 zmm29, [rel vn_idx_lo]
-    vmovdqa32 zmm30, [rel vn_idx_hi]
 
     mov     r14, rcx
     shr     r14, 4
@@ -1370,10 +1356,39 @@ matmul_q8_0_vnni_range:
     mov     rax, r8
     imul    rax, r14
     add     rax, rdi
-    VN_BODY 1
+    mov     [rsp], rax                  ; row r0
+    mov     [rsp + 8], rsi              ; rows
+    mov     [rsp + 16], rdx             ; &out[token 0][r0]
+
+    mov     rdi, [rel q8b_n]            ; tokens left
+    lea     r11, [rel q8b_xq]
+    lea     rbp, [rel q8b_nc]
+    lea     r10, [rel q8b_sx]
+.tile4:
+    cmp     rdi, 4
+    jb      .tail
+    VN_ROWS 4
+    add     r11, 4*Q8B_XQ_STRIDE
+    add     rbp, 4*Q8B_XQ_STRIDE
+    add     r10, 4*Q8B_XQ_STRIDE
+    lea     rax, [r13*4]
+    add     [rsp + 16], rax
+    sub     rdi, 4
+    jmp     .tile4
+.tail:
+    test    rdi, rdi
+    jz      .vexit
+    VN_ROWS 1
+    add     r11, Q8B_XQ_STRIDE
+    add     rbp, Q8B_XQ_STRIDE
+    add     r10, Q8B_XQ_STRIDE
+    add     [rsp + 16], r13
+    dec     rdi
+    jmp     .tail
 
 .vexit:
     vzeroupper
+    add     rsp, 24
     pop     r15
     pop     r14
     pop     r13
@@ -1857,14 +1872,19 @@ q8_xs:        resb (Q8_MAX_K / 32) * 4
 alignb 64
 q8_xsum:      resb (Q8_MAX_K / 32) * 4
 %ifndef QWEN35
-alignb 64
+; xq, nc and sx are read at the same offset by the VNNI kernel: their bases
+; sit 1 KB apart modulo 4 KB, so those streams never share L1 sets
+; whatever Q8B_MAX_N is (a multiple of 4 KB apart cost ~10% at 64 tokens)
+alignb 4096
 q8b_xq:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 alignb 64
 q8b_xs:       resb Q8B_MAX_N * Q8B_XS_STRIDE
 %if HAVE_VNNI
-alignb 64
+alignb 4096
+              resb 1024
 q8b_nc:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
-alignb 64
+alignb 4096
+              resb 2048
 q8b_sx:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 %endif
 %endif
