@@ -105,6 +105,8 @@ extern kv_reserve
 extern kv_trim
 extern g_kv_pool_blocks
 extern g_kv_free_blocks
+extern g_vnni_off
+extern g_vnni
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern argmax_f32
@@ -2052,6 +2054,15 @@ print_boot_banner:
     mov     edi, 1
     lea     rsi, [rel ban_avx_tsc]
     call    write_cstr
+    cmp     dword [rel g_vnni], 0       ; batched prefill on AVX512-VNNI
+    je      .no_vnni
+    mov     edi, 1
+    lea     rsi, [rel ban_vnni]
+    call    write_cstr
+.no_vnni:
+    mov     edi, 1
+    lea     rsi, [rel ban_tsc]
+    call    write_cstr
     mov     edi, 1
     mov     rsi, [rel g_tsc_mhz]
     call    write_u64
@@ -2574,7 +2585,7 @@ parse_cmdline:
     lea     rsi, [rel key_batch]
     call    str_eq
     test    eax, eax
-    jz      .chk_ptoks
+    jz      .chk_vnni
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     test    eax, eax
@@ -2582,6 +2593,20 @@ parse_cmdline:
     inc     eax                         ; batch=0: per token, like batch=1
 .batch_set:
     mov     [rel g_prefill_batch], eax
+    jmp     .tok_lp
+
+.chk_vnni:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_vnni]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ptoks
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    test    eax, eax
+    setz    al
+    movzx   eax, al
+    mov     [rel g_vnni_off], eax       ; vnni=0: AVX2 batched kernel
     jmp     .tok_lp
 
 .chk_ptoks:
@@ -2701,12 +2726,14 @@ ban_title_pre:  db "  asm-llm OS v2.0 | Bare-Metal ", 0
 ban_title_post: db " in 100% Pure x86-64 Assembly", 10, 0
 ban_cpu:        db "  CPU   : ", 0
 %if AVX1
-ban_avx_tsc:    db " (AVX1, TSC ", 0
+ban_avx_tsc:    db " (AVX1, ", 0
 %elif SSE2
-ban_avx_tsc:    db " (SSE2, TSC ", 0
+ban_avx_tsc:    db " (SSE2, ", 0
 %else
-ban_avx_tsc:    db " (AVX2+FMA, TSC ", 0
+ban_avx_tsc:    db " (AVX2+FMA, ", 0
 %endif
+ban_vnni:       db "AVX512-VNNI, ", 0
+ban_tsc:        db "TSC ", 0
 ban_mhz_nl:     db " MHz)", 10, 0
 ban_smp:        db "  SMP   : ", 0
 ban_smp_tail:   db " x86-64 cores online (APIC INIT-SIPI-SIPI, lock-free)", 10, 0
@@ -2845,6 +2872,7 @@ key_raw:          db "raw", 0
 key_shift:        db "ctx_shift", 0
 key_shutdown:     db "shutdown", 0
 key_batch:        db "batch", 0
+key_vnni:         db "vnni", 0
 key_print_tokens: db "print_tokens", 0
 %ifdef QWEN35
 key_taps:         db "taps", 0

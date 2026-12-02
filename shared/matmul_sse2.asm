@@ -66,6 +66,12 @@ global q8b_n
 matmul_q8_0_range_any:
     jmp     matmul_q8_0_range
 
+global matmul_detect_vnni
+matmul_detect_vnni:                     ; no VNNI kernel in the SSE2 build
+    mov     dword [rel g_vnni], 0
+    xor     eax, eax
+    ret
+
 ; ----------------------------------------------------------------------------
 ; H2F4 v, t1, t2
 ;   v = 4 x fp16 values, each zero-extended in a 32-bit lane  ->  4 x float32.
@@ -624,6 +630,10 @@ alignb 64
 g_fp16_scales: resd 1
 alignb 8
 q8b_n:         resq 1                   ; always 0
+global g_vnni
+global g_vnni_off
+g_vnni:        resd 1                   ; always 0: no VNNI path here
+g_vnni_off:    resd 1
 alignb 64
 q8_xw:        resb Q8_MAX_K * 2
 alignb 64

@@ -154,7 +154,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check clean
+.PHONY: all inference test-math test-q4 test-vnni check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check clean
 
 all: inference $(TEST) os train
 
@@ -201,6 +201,13 @@ q4-avx-guard:
 
 test-q4: $(TEST_Q4)
 	python3 scripts/test_q4.py --bin $(TEST_Q4)
+
+# AVX512-VNNI batched matmul: bit-identical to the AVX2 kernel, + GMAC/s
+# (needs a C compiler; skips itself on a CPU without AVX512-VNNI)
+test-vnni: $(BUILD)/matmul.o
+	$(CC) -O2 -no-pie -o $(BUILD)/matmul_vnni tests/kernels/matmul_vnni.c $(BUILD)/matmul.o
+	@for a in "64 1024 25" "33 1024 1" "7 2048 30" "4096 1024 25 28" "1024 3072 25 28" "256 12288 32"; do \
+		$(BUILD)/matmul_vnni $$a || exit 1; done
 
 check: $(TARGET)
 	ls -la $(TARGET)

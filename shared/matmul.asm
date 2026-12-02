@@ -47,6 +47,9 @@
 ;   dequant_row_q8_0  : (const void *row_ptr, float *out, uint64 K)
 ;   matmul_q8_0_range : (const void *W, const float *x, float *out,
 ;                        uint64 K, uint64 r0, uint64 r1)
+;   matmul_q8_0_batch_range / matmul_q8_0_vnni_range : batched prefill
+;                       (q8b_n tokens; VNNI path when g_vnni, bit-identical)
+;   matmul_detect_vnni : AVX512F+VL+VNNI and OS ZMM state -> g_vnni
 ;   dot_f32_avx2      : (const float *a, const float *b, uint64 n) -> xmm0
 ;   saxpy_f32_avx2    : (float *dst, const float *src, uint64 n, float alpha)
 ; ============================================================================
@@ -110,7 +113,11 @@ matmul_set_fp16:
     test    rdi, rdi
     setnz   al
     mov     [rel g_fp16_scales], eax
+%if FAST_Q8
+    jmp     matmul_detect_vnni
+%else
     ret
+%endif
 
 %if FAST_Q8
 ; ----------------------------------------------------------------------------
@@ -1104,14 +1111,338 @@ align 16
     pop     rbx
     ret
 
+%if AVX1 == 0
+; ----------------------------------------------------------------------------
+; AVX512-VNNI batched path (g_vnni != 0, K % 128 == 0)
+;
+; Same arithmetic as ROWDOT_* per (row, token), lane for lane:
+;   int32 lane = sum of 4 byte products: vpdpbusd needs u8 x s8, so the
+;     weight byte is biased to u8 (w xor 0x80 = w + 128) and the accumulator
+;     starts at -128 * sum4(x) (q8b_nc, per token): exact, no saturation.
+;   zmm [blk 4j | blk 4j+1] and [blk 4j+2 | blk 4j+3] are the old acc0|acc1 and
+;     acc2|acc3 ymm accumulators; fp32 scale products sw * sx, cvt, fma and the
+;     final reduction tree are the same ops -> bit-identical results.
+; Register tile: 2 rows x 4 tokens (16 zmm accumulators); biased weights and
+; expanded row scales are built once per row and reused by the 4 tokens.
+; Token tails (q8b_n % 4, only in a prompt's last chunk) run 1-wide tiles.
+; FP16 row scales only (.asmbin v2+, the exporter's default): v1 files with
+; fp32 scales keep the AVX2 kernel (matmul_detect_vnni), which keeps the
+; code to 4 tile instances.
+;
+; Per-token data (stride Q8B_XQ_STRIDE, same byte offset as xq):
+;   q8b_nc : int32[8] per block = -128 * sum of 4 consecutive xq bytes
+;   q8b_sx : fp32[8]  per block = xs[block] broadcast
+; ----------------------------------------------------------------------------
+
+; void q8b_prep_slot(uint64 b, uint64 K): fill q8b_nc / q8b_sx of slot b
+; from its q8b_xq / q8b_xs (no-op unless g_vnni).
+global q8b_prep_slot
+q8b_prep_slot:
+    cmp     dword [rel g_vnni], 0
+    je      .pret
+    imul    rax, rdi, Q8B_XQ_STRIDE
+    lea     rdx, [rel q8b_xq]
+    add     rdx, rax
+    lea     r8,  [rel q8b_nc]
+    add     r8,  rax
+    lea     r9,  [rel q8b_sx]
+    add     r9,  rax
+    imul    rcx, rdi, Q8B_XS_STRIDE
+    lea     r10, [rel q8b_xs]
+    add     r10, rcx
+    vpbroadcastd zmm1, [rel vn_bias]
+    vpxord  zmm2, zmm2, zmm2
+    xor     eax, eax                    ; byte offset, 2 blocks per step
+.plp:
+    cmp     rax, rsi
+    jae     .pdone
+    vpxord  zmm0, zmm0, zmm0
+    vpdpbusd zmm0, zmm1, [rdx + rax]    ; 128 * sum4(x) per lane
+    vpsubd  zmm0, zmm2, zmm0
+    vmovdqa32 [r8 + rax], zmm0
+    mov     rcx, rax
+    shr     rcx, 3                      ; block * 4 bytes
+    vbroadcastss ymm3, [r10 + rcx]
+    vbroadcastss ymm4, [r10 + rcx + 4]
+    vinsertf64x4 zmm3, zmm3, ymm4, 1
+    vmovaps [r9 + rax], zmm3
+    add     rax, 64
+    jmp     .plp
+.pdone:
+    vzeroupper
+.pret:
+    ret
+
+; VN_ROWPREP r, wreg: biased weights + expanded scales of row r (0|1) for the
+; 128-byte group at rbx; r9 = offset of its scales from the row start. %3 = 1 for fp16 scales.
+%macro VN_ROWPREP 3
+    %assign %%w0 16 + 2*%1
+    %assign %%w1 17 + 2*%1
+    %assign %%s0 20 + 2*%1
+    %assign %%s1 21 + 2*%1
+    vpxord  zmm%[%%w0], zmm28, [%2 + rbx]
+    vpxord  zmm%[%%w1], zmm28, [%2 + rbx + 64]
+  %if %3
+    vcvtph2ps xmm31, qword [%2 + r9]
+  %else
+    vmovups xmm31, [%2 + r9]
+  %endif
+    vpermps zmm%[%%s0], zmm29, zmm31
+    vpermps zmm%[%%s1], zmm30, zmm31
+%endmacro
+
+; VN_GROUP R, T, fp16: one 128-byte K group for an R x T tile; prefetches
+; the matching part of the next row pair (r8) so its first tile hits cache.
+%macro VN_GROUP 3
+    prefetcht0 [r8 + rbx*2]
+    prefetcht0 [r8 + rbx*2 + 64]
+    VN_ROWPREP 0, rax, %3
+  %if %1 == 2
+    VN_ROWPREP 1, r12, %3
+  %endif
+  %assign %%t 0
+  %rep %2
+    %assign %%r 0
+    %rep %1
+      %assign %%h 0
+      %rep 2
+        %assign %%acc 2*(%%r*4 + %%t) + %%h
+        %assign %%w   16 + 2*%%r + %%h
+        %assign %%s   20 + 2*%%r + %%h
+        %assign %%off %%t*Q8B_XQ_STRIDE + 64*%%h
+        vmovdqa32 zmm24, [rbp + rbx + %%off]
+        vpdpbusd  zmm24, zmm%[%%w], [r11 + rbx + %%off]
+        vcvtdq2ps zmm24, zmm24
+        vmulps    zmm25, zmm%[%%s], [r10 + rbx + %%off]
+        vfmadd231ps zmm%[%%acc], zmm24, zmm25
+        %assign %%h %%h+1
+      %endrep
+      %assign %%r %%r+1
+    %endrep
+    %assign %%t %%t+1
+  %endrep
+%endmacro
+
+; VN_STORE acc_pair_index, dst: ROWDOT reduction tree of [zmmA|zmmB] -> dst
+%macro VN_STORE 2
+    %assign %%a 2*(%1)
+    %assign %%b 2*(%1) + 1
+    vextractf64x4 ymm24, zmm%[%%a], 1
+    vaddps  ymm%[%%a], ymm%[%%a], ymm24     ; acc0 + acc1
+    vextractf64x4 ymm25, zmm%[%%b], 1
+    vaddps  ymm%[%%b], ymm%[%%b], ymm25     ; acc2 + acc3
+    vaddps  ymm%[%%a], ymm%[%%a], ymm%[%%b]
+    vhaddps ymm%[%%a], ymm%[%%a], ymm%[%%a]
+    vhaddps ymm%[%%a], ymm%[%%a], ymm%[%%a]
+    vextractf32x4 xmm24, ymm%[%%a], 1
+    vaddss  xmm%[%%a], xmm%[%%a], xmm24
+    vmovss  %2, xmm%[%%a]
+%endmacro
+
+; VN_TILE R, T, fp16: one R x T tile over all of K; outputs at rcx
+%macro VN_TILE 3
+  %assign %%r 0
+  %rep %1
+    %assign %%t 0
+    %rep %2
+      %assign %%a 2*(%%r*4 + %%t)
+      %assign %%b %%a + 1
+      vpxord  zmm%[%%a], zmm%[%%a], zmm%[%%a]
+      vpxord  zmm%[%%b], zmm%[%%b], zmm%[%%b]
+      %assign %%t %%t+1
+    %endrep
+    %assign %%r %%r+1
+  %endrep
+    lea     r8, [rax + r14*2]           ; next row pair (prefetch target)
+    xor     ebx, ebx
+    mov     r9, r15                     ; row scales start at row + K
+align 16
+%%k:
+    VN_GROUP %1, %2, %3
+    add     rbx, 128
+  %if %3
+    add     r9, 8
+  %else
+    add     r9, 16
+  %endif
+    cmp     rbx, r15
+    jb      %%k
+    lea     r8, [r13 + r13*2]           ; 3 * out_stride
+  %assign %%r 0
+  %rep %1
+    VN_STORE 4*%%r, [rcx + 4*%%r]
+    %if %2 > 1
+      VN_STORE 4*%%r + 1, [rcx + r13 + 4*%%r]
+    %endif
+    %if %2 > 2
+      VN_STORE 4*%%r + 2, [rcx + r13*2 + 4*%%r]
+    %endif
+    %if %2 > 3
+      VN_STORE 4*%%r + 3, [rcx + r8 + 4*%%r]
+    %endif
+    %assign %%r %%r+1
+  %endrep
+%endmacro
+
+; VN_TILES R, fp16: all token tiles (4 wide, then a 1..3 wide tail) for the
+; current R rows (rax[, r12]); outputs at rdx (+4 for row 1)
+%macro VN_TILES 2
+    mov     rdi, [rel q8b_n]            ; tokens left
+    lea     r11, [rel q8b_xq]
+    lea     rbp, [rel q8b_nc]
+    lea     r10, [rel q8b_sx]
+    mov     rcx, rdx                    ; &out[tile token 0][row]
+%%tile4:
+    cmp     rdi, 4
+    jb      %%tail
+    VN_TILE %1, 4, %2
+    add     r11, 4*Q8B_XQ_STRIDE
+    add     rbp, 4*Q8B_XQ_STRIDE
+    add     r10, 4*Q8B_XQ_STRIDE
+    lea     rcx, [rcx + r13*4]
+    sub     rdi, 4
+    jmp     %%tile4
+%%tail:
+    test    rdi, rdi
+    jz      %%done
+    VN_TILE %1, 1, %2
+    add     r11, Q8B_XQ_STRIDE
+    add     rbp, Q8B_XQ_STRIDE
+    add     r10, Q8B_XQ_STRIDE
+    add     rcx, r13
+    dec     rdi
+    jmp     %%tail
+%%done:
+%endmacro
+
+; VN_BODY fp16: row-pair loop, then a single-row tail
+%macro VN_BODY 1
+%%pair:
+    cmp     rsi, 2
+    jb      %%one
+    lea     r12, [rax + r14]
+    VN_TILES 2, %1
+    lea     rax, [rax + r14*2]
+    add     rdx, 8
+    sub     rsi, 2
+    jmp     %%pair
+%%one:
+    test    rsi, rsi
+    jz      .vexit
+    VN_TILES 1, %1
+    jmp     .vexit
+%endmacro
+
+; void matmul_q8_0_vnni_range(const void *W, (unused), float *out,
+;                             uint64 K, uint64 r0, uint64 r1)
+; Same contract as matmul_q8_0_batch_range; K % 128 == 0.
+global matmul_q8_0_vnni_range
+matmul_q8_0_vnni_range:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+
+    mov     rsi, r9
+    sub     rsi, r8                     ; rows_left
+    jle     .vexit
+    lea     rdx, [rdx + r8 * 4]
+    mov     r15, rcx                    ; K
+    mov     r13, [rel q8b_out_stride]
+    vpbroadcastd zmm28, [rel vn_bias]
+    vmovdqa32 zmm29, [rel vn_idx_lo]
+    vmovdqa32 zmm30, [rel vn_idx_hi]
+
+    mov     r14, rcx
+    shr     r14, 4
+    add     r14, rcx                    ; row_stride (fp16 scales)
+    mov     rax, r8
+    imul    rax, r14
+    add     rax, rdi
+    VN_BODY 1
+
+.vexit:
+    vzeroupper
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; uint32 matmul_detect_vnni(void): g_vnni = AVX512F+VL+VNNI usable (CPUID +
+; OS-enabled ZMM state in XCR0) && g_vnni_allow. Returns g_vnni.
+global matmul_detect_vnni
+matmul_detect_vnni:
+    push    rbx
+    xor     r8d, r8d
+    mov     eax, 1
+    cpuid
+    bt      ecx, 27                     ; OSXSAVE
+    jnc     .dno
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    mov     eax, ebx
+    and     eax, (1 << 16) | (1 << 31)  ; AVX512F | AVX512VL
+    cmp     eax, (1 << 16) | (1 << 31)
+    jne     .dno
+    bt      ecx, 11                     ; AVX512_VNNI
+    jnc     .dno
+    xor     ecx, ecx
+    xgetbv
+    and     eax, 0xE6                   ; SSE | AVX | opmask | ZMM_Hi256 | Hi16_ZMM
+    cmp     eax, 0xE6
+    jne     .dno
+    cmp     dword [rel g_fp16_scales], 0
+    je      .dno                        ; v1 fp32 scales: AVX2 kernel
+    mov     r8d, [rel g_vnni_off]
+    xor     r8d, 1                      ; allowed unless g_vnni_off
+.dno:
+    mov     [rel g_vnni], r8d
+    mov     eax, r8d
+    pop     rbx
+    ret
+
+%else
+; AVX1 build: no AVX512 code in the binary; the batched path uses ROWDOT only.
+global q8b_prep_slot
+global matmul_detect_vnni
+q8b_prep_slot:
+    ret
+
+matmul_detect_vnni:
+    mov     dword [rel g_vnni], 0
+    xor     eax, eax
+    ret
+%endif
+
 ; Thread-pool entry: batched kernel while q8b_n != 0, else the 1-token kernel.
 matmul_q8_0_range_any:
     cmp     qword [rel q8b_n], 0
-    jne     matmul_q8_0_batch_range
-    jmp     matmul_q8_0_range
+    je      matmul_q8_0_range
+%if AVX1
+    jmp     matmul_q8_0_batch_range
 %else
+    cmp     dword [rel g_vnni], 0
+    je      matmul_q8_0_batch_range
+    test    rcx, 127
+    jnz     matmul_q8_0_batch_range
+    jmp     matmul_q8_0_vnni_range
+%endif
+%else
+; qwen35 kernel: per-token prefill only, no batched or VNNI kernels
+global matmul_detect_vnni
 matmul_q8_0_range_any:
     jmp     matmul_q8_0_range
+
+matmul_detect_vnni:
+    mov     dword [rel g_vnni], 0
+    xor     eax, eax
+    ret
 %endif
 
 %else
@@ -1385,8 +1716,14 @@ matmul_q8_0_range:
 %endif
 
 %if FAST_Q8 == 0
+global matmul_detect_vnni
 matmul_q8_0_range_any:
     jmp     matmul_q8_0_range
+
+matmul_detect_vnni:                     ; no batched / VNNI kernels with FAST_Q8=0
+    mov     dword [rel g_vnni], 0
+    xor     eax, eax
+    ret
 %endif
 
 ; ----------------------------------------------------------------------------
@@ -1461,6 +1798,14 @@ q8_f127:      dd 127.0
 q8_inv_127:   dd 0.007874015748031496       ; 1.0f / 127.0f
 q8_one16:     dw 1
 q8_min_i8:    db -127
+%if AVX1 == 0
+%ifndef QWEN35
+align 64
+vn_idx_lo:    dd 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1
+vn_idx_hi:    dd 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3
+vn_bias:      dd 0x80808080
+%endif
+%endif
 %if AVX1
 align 16
 q8_one16x8:   times 8 dw 1
@@ -1490,6 +1835,10 @@ section .bss
 alignb 64
 g_fp16_scales: resd 1
 g_wq4:        resd 1                    ; 0 = Q8_0, 1 = Q4_0, 2 = Q4_K (FAST_Q8 only)
+global g_vnni
+g_vnni:        resd 1                   ; 1 = batched matmul uses AVX512-VNNI
+global g_vnni_off
+g_vnni_off:    resd 1                   ; 1 = never use the AVX512-VNNI path
 %if FAST_Q8
 alignb 64
 q8_xq:        resb Q8_MAX_K
@@ -1502,6 +1851,12 @@ alignb 64
 q8b_xq:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 alignb 64
 q8b_xs:       resb Q8B_MAX_N * Q8B_XS_STRIDE
+%if AVX1 == 0
+alignb 64
+q8b_nc:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
+alignb 64
+q8b_sx:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
+%endif
 %endif
 %endif
 alignb 8
