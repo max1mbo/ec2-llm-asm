@@ -105,6 +105,8 @@ serial_putc:
 serial_try_getc:
     mov     dx, COM1_LSR
     in      al, dx
+    cmp     al, 0xFF                    ; floating bus: no UART (would look like data ready forever)
+    je      .none
     test    al, 0x01
     jz      .none
     mov     dx, COM1_PORT

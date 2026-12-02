@@ -78,6 +78,7 @@ AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -I$(SHARED_DIR)/
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
+TEST_Q4 := $(BUILD)/test_q4
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
@@ -95,6 +96,12 @@ TEST_OBJS := \
 	$(BUILD)/math.o \
 	$(BUILD)/matmul.o \
 	$(BUILD)/test_math.o
+
+TEST_Q4_OBJS := \
+	$(BUILD)/syscalls.o \
+	$(BUILD)/math.o \
+	$(BUILD)/matmul.o \
+	$(BUILD)/test_q4.o
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
 P2_DIR     := 02-baremetal-os
@@ -147,7 +154,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-vnni check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean os-disk os-run-uefi os-run-bios-disk
+.PHONY: all inference test-math test-vnni test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean os-disk os-run-uefi os-run-bios-disk
 
 all: inference $(TEST) os train
 
@@ -184,6 +191,19 @@ $(TARGET): $(P1_OBJS)
 
 $(TEST): $(TEST_OBJS)
 	$(LD) $(LDFLAGS) $(TEST_OBJS) -o $@
+
+$(BUILD)/test_q4.o: $(P1_DIR)/test_q4.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) q4-avx-guard
+	$(NASM) $(AFLAGS) $< -o $@
+
+$(TEST_Q4): $(TEST_Q4_OBJS) | q4-avx-guard
+	$(LD) $(LDFLAGS) $(TEST_Q4_OBJS) -o $@
+
+.PHONY: q4-avx-guard
+q4-avx-guard:
+	@test "$(AVX1)" != 1 -a "$(SSE2)" != 1 || { echo "test-q4 has no AVX1/SSE2 build (Q4 kernels need AVX2+FMA+F16C)" >&2; exit 2; }
+
+test-q4: $(TEST_Q4)
+	python3 scripts/test_q4.py --bin $(TEST_Q4)
 
 check: $(TARGET)
 	ls -la $(TARGET)

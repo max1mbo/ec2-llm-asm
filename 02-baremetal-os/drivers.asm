@@ -102,6 +102,8 @@ serial_putc:
 serial_try_getc:
     mov     dx, COM1_LSR
     in      al, dx
+    cmp     al, 0xFF                    ; floating bus: no UART (0xFF would read as BREAK = reboot key)
+    je      .none
     test    al, 0x10                    ; BI (Break Interrupt)
     jnz     .brk
     test    al, 0x01                    ; DR (Data Ready)

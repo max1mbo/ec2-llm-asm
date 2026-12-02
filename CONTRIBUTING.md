@@ -40,7 +40,7 @@ Before opening a PR, please confirm all of the following:
 1. **Small, focused diff:** One cohesive change per PR. Avoid unrelated formatting sweeps or edits to untouched phases.
 2. **Zero new runtime dependencies:** Do not introduce libc, shared libraries, or new runtime tools into core binaries.
 3. **Reproducible numbers only:** Include the exact commands and measured parity/benchmark outputs in your PR description. Never alter benchmark tables or binary size claims in `README.md` without an independently reproducible run.
-4. **Preserve formats & builds:** Keep `.asmbin` v1/v2 compatibility intact and verify that builds and checks pass cleanly:
+4. **Preserve formats & builds:** Keep `.asmbin` v1/v2 compatibility intact (Q4_0 / Q4_K is v4; v3 is reserved for Qwen3.5 hybrid and is rejected) and verify that builds and checks pass cleanly:
 
 ```bash
 # Phases 1–3 build, ELF inspection, and assembly math kernel tests
