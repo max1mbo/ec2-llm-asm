@@ -221,6 +221,13 @@ tp_init:
     cmp     dword [rel tp_stop], 0
     jne     .worker_exit
     mov     r13d, eax                   ; latch new generation
+    ; "started" mark next to the done slot: the main thread then tells a
+    ; worker that is just slower (long prefill matmuls) from one that is not
+    ; running at all (oversubscribed CPU), see tp_matmul_q8_0.yield_tid
+    lea     rax, [rel tp_done_arr]
+    mov     rcx, r12
+    shl     rcx, 6
+    mov     [rax + rcx + 4], r13d
 
     ; Deterministic balanced row/head slice [r0, r1) for tid = r12
     mov     rcx, [rel tp_M]
@@ -433,6 +440,13 @@ tp_matmul_q8_0:
     dec     r9d
     jmp     .spin_tid
 .yield_tid:
+    ; Only a worker that has not even started this job counts toward the
+    ; contention latch (it was not scheduled: more runnable threads than
+    ; CPUs). One that is running but not done yet is plain imbalance, common
+    ; with millisecond-long batched-prefill matmuls; latching on it put every
+    ; worker to sleep on the futex between all later jobs.
+    cmp     dword [rdi + rdx + 4], r12d
+    je      .do_yield
     cmp     dword [rel tp_worker_spin], SPIN_LIMIT_CONTEND
     je      .do_yield
     inc     dword [rel tp_yields]
