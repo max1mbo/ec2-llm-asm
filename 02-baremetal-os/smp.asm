@@ -22,8 +22,9 @@ extern pml4_table
 extern gdt64_ptr
 extern idt64_ptr
 extern enable_avx_fpu
-extern pit_delay_us
+extern delay_us
 extern timer_ns
+extern g_rsdp_ptr
 extern matmul_q8_0_range_any
 extern q8b_n
 %if FAST_Q8
@@ -48,6 +49,9 @@ global tp_deltanet
 global g_smp_total_cpus
 global g_smp_online_cpus
 global g_smp_apic_base
+global g_apic_x2
+global g_opt_x2apic
+global g_acpi_src
 
 ; ----------------------------------------------------------------------------
 ; uint64 smp_init(uint64 max_threads in rdi; 0 = use all detected CPUs)
@@ -85,9 +89,19 @@ smp_init:
     mov     ecx, 256 / 4
     rep     stosd
 
-    ; Read Local APIC base address from IA32_APIC_BASE MSR (0x1B)
+    ; Optional: force x2APIC mode (cmdline x2apic=1) to exercise the MSR path
+    cmp     dword [rel g_opt_x2apic], 0
+    je      .apic_mode
+    call    apic_switch_x2
+.apic_mode:
+    ; Read IA32_APIC_BASE MSR (0x1B): bit 10 = x2APIC (EXTD), bits 12+ = base.
+    ; Firmware may hand over in x2APIC mode, where xAPIC MMIO is dead.
     mov     ecx, 0x1B
     rdmsr
+    xor     r8d, r8d
+    test    eax, (1 << 10)
+    setnz   r8b
+    mov     [rel g_apic_x2], r8d
     shl     rdx, 32
     or      rax, rdx
     and     rax, ~0xFFF
@@ -99,13 +113,10 @@ smp_init:
     mov     r13, rax                    ; r13 = apic_base
 
     ; Software-enable Local APIC (SVR bit 8 = 0x100, spurious vector 0xFF)
-    mov     eax, [r13 + APIC_REG_SVR]
-    or      eax, 0x1FF
-    mov     [r13 + APIC_REG_SVR], eax
+    call    apic_enable_svr
 
     ; Read BSP Local APIC ID
-    mov     eax, [r13 + APIC_REG_ID]
-    shr     eax, 24
+    call    apic_read_id
     mov     [rel bsp_apic_id], al
     movzx   rcx, al
     lea     rdx, [rel ap_started]
@@ -164,7 +175,7 @@ smp_init:
 .init_delay:
     ; Step 2: 10 ms delay (Intel MP spec)
     mov     rdi, 10000
-    call    pit_delay_us
+    call    delay_us
 
     ; Step 3: Send 1st SIPI (vector = 0x08 -> physical 0x8000) to all target APs
     xor     ebx, ebx
@@ -181,7 +192,7 @@ smp_init:
 .sipi1_delay:
     ; Step 4: 200 us delay
     mov     rdi, 200
-    call    pit_delay_us
+    call    delay_us
 
     ; Step 5: Send 2nd SIPI ONLY to APs that have not yet checked in
     xor     ebx, ebx
@@ -218,22 +229,20 @@ smp_init:
 ; Fallback when ACPI MADT is unavailable (e.g. UEFI Multiboot 1 without BIOS RSDP):
 ; Uses Local APIC "All Excluding Self" shorthand INIT + SIPI.
 .wake_broadcast:
-    mov     dword [r13 + APIC_REG_ESR], 0
-    mov     dword [r13 + APIC_REG_ICR_HI], 0
-    mov     dword [r13 + APIC_REG_ICR_LO], 0x000C4500 ; All Excl Self, INIT Assert
-    call    apic_wait_icr
+    xor     edi, edi
+    mov     esi, 0x000C4500             ; All Excl Self, INIT Assert
+    call    apic_send_ipi
 
     mov     rdi, 10000
-    call    pit_delay_us
+    call    delay_us
 
-    mov     dword [r13 + APIC_REG_ESR], 0
-    mov     dword [r13 + APIC_REG_ICR_HI], 0
-    mov     dword [r13 + APIC_REG_ICR_LO], 0x000C4600 | TRAMP_VECTOR
-    call    apic_wait_icr
+    xor     edi, edi
+    mov     esi, 0x000C4600 | TRAMP_VECTOR ; All Excl Self, SIPI
+    call    apic_send_ipi
 
     ; Wait 25 ms for APs to boot and check in
     mov     rdi, 25000
-    call    pit_delay_us
+    call    delay_us
 
     mov     eax, [rel g_smp_online_cpus]
     mov     [rel g_smp_total_cpus], eax
@@ -281,15 +290,79 @@ apic_wait_icr:
 
 ; ----------------------------------------------------------------------------
 ; Internal: apic_send_ipi(uint8 dest_apic_id in dil, uint32 icr_lo in esi)
-; Assumes r13 = apic_base.
+; xAPIC: MMIO ICR (assumes r13 = apic_base). x2APIC: single 64-bit MSR 0x830
+; write (destination in EDX), no delivery-status polling needed.
 ; ----------------------------------------------------------------------------
 apic_send_ipi:
+    cmp     dword [rel g_apic_x2], 0
+    jne     .x2
     mov     dword [r13 + APIC_REG_ESR], 0
     movzx   eax, dil
     shl     eax, 24
     mov     [r13 + APIC_REG_ICR_HI], eax
     mov     [r13 + APIC_REG_ICR_LO], esi
     jmp     apic_wait_icr
+.x2:
+    movzx   edx, dil
+    mov     eax, esi
+    mov     ecx, 0x830                  ; IA32_X2APIC_ICR
+    wrmsr
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: switch this CPU's Local APIC to x2APIC mode (if CPUID.1:ECX[21])
+; ----------------------------------------------------------------------------
+apic_switch_x2:
+    push    rbx
+    mov     eax, 1
+    cpuid
+    bt      ecx, 21
+    jnc     .out
+    mov     ecx, 0x1B
+    rdmsr
+    test    eax, (1 << 10)
+    jnz     .out
+    or      eax, (1 << 11) | (1 << 10)  ; EN | EXTD (xAPIC -> x2APIC is legal)
+    wrmsr
+.out:
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: software-enable Local APIC via SVR (spurious vector 0xFF)
+; ----------------------------------------------------------------------------
+apic_enable_svr:
+    cmp     dword [rel g_apic_x2], 0
+    jne     .x2
+    mov     rax, [rel g_smp_apic_base]
+    mov     ecx, [rax + APIC_REG_SVR]
+    or      ecx, 0x1FF
+    mov     [rax + APIC_REG_SVR], ecx
+    ret
+.x2:
+    mov     ecx, 0x80F                  ; IA32_X2APIC_SIVR
+    rdmsr
+    or      eax, 0x1FF
+    wrmsr
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: eax = this CPU's Local APIC ID. Checks this CPU's own mode, so it
+; is correct on APs regardless of what the BSP uses. Clobbers rcx, rdx.
+; ----------------------------------------------------------------------------
+apic_read_id:
+    mov     ecx, 0x1B
+    rdmsr
+    test    eax, (1 << 10)
+    jnz     .x2
+    mov     rax, [rel g_smp_apic_base]
+    mov     eax, [rax + APIC_REG_ID]
+    shr     eax, 24
+    ret
+.x2:
+    mov     ecx, 0x802                  ; IA32_X2APIC_APICID
+    rdmsr
+    ret
 
 ; ----------------------------------------------------------------------------
 ; Internal: Copy 16->32->64 trampoline to 0x8000 and populate mailbox fields
@@ -319,17 +392,33 @@ acpi_discover_madt:
     push    r13
     mov     dword [rel n_ap_ids], 0
     mov     dword [rel g_smp_total_cpus], 1
+    mov     dword [rel g_acpi_src], ACPI_SRC_NONE
 
-    ; 0. UEFI boot: RSDP handed over from the firmware configuration table
+    ; 0a. UEFI boot through the upstream loader: RSDP from the firmware
+    ;     configuration table
     mov     rax, [rel g_uefi_rsdp]
     test    rax, rax
-    jz      .scan_ebda
+    jz      .scan_mb2
     cmp     dword [rax], 'RSD '
-    jne     .scan_ebda
+    jne     .scan_mb2
     cmp     dword [rax + 4], 'PTR '
-    je      .have_rsdp
+    jne     .scan_mb2
+    mov     dword [rel g_acpi_src], ACPI_SRC_BOOTLOADER
+    jmp     .have_rsdp
 
-.scan_ebda:
+.scan_mb2:
+    ; 0b. Bootloader-provided RSDP (Multiboot 2 ACPI tag; required under UEFI,
+    ;    where the RSDP lives in the EFI system table, not the BIOS area)
+    mov     rax, [rel g_rsdp_ptr]
+    test    rax, rax
+    jz      .scan_legacy
+    mov     r8, 0x2052545020445352      ; "RSD PTR "
+    cmp     [rax], r8
+    jne     .scan_legacy
+    mov     dword [rel g_acpi_src], ACPI_SRC_BOOTLOADER
+    jmp     .have_rsdp
+
+.scan_legacy:
     ; 1. Scan EBDA (BDA 0x40E << 4, 1 KiB)
     movzx   rdi, word [abs 0x40E]
     shl     rdi, 4
@@ -340,7 +429,7 @@ acpi_discover_madt:
     mov     rsi, 1024
     call    find_rsdp_in_range
     test    rax, rax
-    jnz     .have_rsdp
+    jnz     .have_bios_rsdp
 
 .scan_bios:
     ; 2. Scan BIOS ROM area 0xE0000 .. 0xFFFFF (128 KiB)
@@ -349,6 +438,8 @@ acpi_discover_madt:
     call    find_rsdp_in_range
     test    rax, rax
     jz      .not_found
+.have_bios_rsdp:
+    mov     dword [rel g_acpi_src], ACPI_SRC_BIOS
 
 .have_rsdp:
     mov     rbx, rax                    ; rbx = RSDP ptr
@@ -553,12 +644,17 @@ ap_entry64:
     ; Enable SSE / AVX / AVX2 / FMA / MXCSR identically to BSP!
     call    enable_avx_fpu
 
-    ; Record own APIC ID in ap_started[] and announce online
-    mov     rax, [rel g_smp_apic_base]
-    mov     eax, [rax + APIC_REG_ID]
-    shr     eax, 24
+    ; Match the BSP's APIC mode, then record own APIC ID and announce online
+    cmp     dword [rel g_apic_x2], 0
+    je      .ap_read_id
+    call    apic_switch_x2
+.ap_read_id:
+    call    apic_read_id
+    cmp     eax, 255
+    ja      .ap_id_done
     lea     rcx, [rel ap_started]
     mov     byte [rcx + rax], 1
+.ap_id_done:
     lock inc dword [rel g_smp_online_cpus]
 
     ; Enter lock-free spin-barrier matmul worker loop (identical math to Phase 1!)
@@ -973,6 +1069,9 @@ tp_done_arr:       resb OS_MAX_CPUS * 64
 
 alignb 64
 g_smp_apic_base:   resq 1
+g_apic_x2:         resd 1             ; 1 = Local APIC in x2APIC (MSR) mode
+g_opt_x2apic:      resd 1             ; cmdline x2apic=1: force x2APIC
+g_acpi_src:        resd 1             ; ACPI_SRC_*
 g_smp_total_cpus:  resd 1
 g_smp_online_cpus: resd 1
 smp_next_tid:      resd 1

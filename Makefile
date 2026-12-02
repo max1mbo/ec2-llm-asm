@@ -102,6 +102,9 @@ OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
 OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
+OS_DISK    := $(BUILD)/asm-llm-os$(OS_SUFFIX).img
+OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
 OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(MODEL_ARCH),qwen35)
 OS_AFLAGS  += -DQWEN35=1
@@ -114,6 +117,10 @@ OS_OBJS := \
 	$(OS_BUILD)/fbcon.o \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
+	$(OS_BUILD)/pci.o \
+	$(OS_BUILD)/virtio_net.o \
+	$(OS_BUILD)/ena.o \
+	$(OS_BUILD)/net.o \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
@@ -136,7 +143,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean
+.PHONY: all inference test-math check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean os-disk os-run-uefi os-run-bios-disk
 
 all: inference $(TEST) os train
 
@@ -219,6 +226,27 @@ os-check: $(OS_ELF)
 
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
+
+# Raw GPT disk image (UEFI + optional legacy BIOS GRUB, multiboot2) for EC2/EBS
+os-disk: $(OS_ELF)
+	bash scripts/mkdisk.sh "$(OS_ELF)" "$(MODEL)" "$(OS_DISK)" '$(CMDLINE)'
+
+# Boot the disk image like an EC2 Nitro instance: OVMF UEFI, root disk on NVMe
+os-run-uefi:
+	cp $(OVMF_VARS) $(BUILD)/OVMF_VARS.fd
+	qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -m $(RAM) -smp $(SMP) \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(BUILD)/OVMF_VARS.fd \
+		-drive file=$(OS_DISK),if=none,id=root,format=raw \
+		-device nvme,drive=root,serial=asmllm0 \
+		-nographic -no-reboot
+
+# Boot the disk image with SeaBIOS (legacy BIOS; needs grub-pc-bin at build)
+os-run-bios-disk:
+	qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -m $(RAM) -smp $(SMP) \
+		-drive file=$(OS_DISK),if=none,id=root,format=raw \
+		-device nvme,drive=root,serial=asmllm0 \
+		-nographic -no-reboot
 
 # Scan built binaries for instructions outside the selected baseline.
 #   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile

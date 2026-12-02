@@ -1,0 +1,206 @@
+# ec2/ — asm-llm OS as a bare EC2 instance (no Linux)
+
+`02-baremetal-os` booted directly as an EC2 Nitro instance from a custom AMI:
+the Nitro hypervisor takes the place of local KVM, and the model is reached over
+the virtual COM1 (EC2 Serial Console, or `get-console-output`). Inside the
+instance there is no Linux, no TCP/IP, no ENA driver, no SSH server and no
+filesystem after boot.
+
+```text
+EC2 Nitro -> UEFI or legacy BIOS -> GRUB (ESP on EBS/NVMe) -> multiboot2
+          -> asm-llm-os.elf (26 KB) + model.asmbin (614 MiB) in RAM -> COM1 0x3F8
+client    -> ssh <instance>.port0@serial-console.ec2-instance-connect.<region>.aws
+          -> AWS Serial Console service -> COM1
+```
+
+**Status: works.** First boot on 2026-11-27 (`m7i-flex.large`, us-west-2, UEFI):
+greedy tokens identical to local QEMU, interactive multi-turn chat over the
+EC2 Serial Console, and **TCP/IP over ENA**: `nc <public-ip> 7777` reaches the
+model over the internet, still with no Linux inside the instance
+([TCP/IP over ENA](#tcpip-over-ena)).
+
+## Quick start
+
+```bash
+make os os-disk                       # kernel + 1 GiB GPT image (UEFI + legacy BIOS)
+ec2/ec2.sh all                        # image -> EBS snapshot -> AMI -> instance
+ec2/ec2.sh console                    # boot log + [hw] line (passive, after ~1 min)
+ec2/ec2.sh serial                     # interactive chat on COM1 ('~.' to quit)
+ec2/ec2.sh cleanup                    # terminate + deregister AMI + delete snapshot
+```
+
+A batch prompt can be baked into the image instead of chatting:
+`make os-disk CMDLINE='prompt="Hello" max_tokens=64 shutdown=0'`.
+With `shutdown=1` the guest powers itself off after answering (ACPI S5 works on
+Nitro), and the instance is terminated, which also discards its console buffer.
+
+## Prerequisites (one-time AWS setup)
+
+- **Identity:** an IAM user with `PowerUserAccess` and MFA, used through
+  `aws login` (AWS CLI >= 2.32): short-lived credentials, no access keys on disk.
+  Root is used only for MFA and billing.
+- **Region:** any region with the instance type; `ec2.sh` uses the profile region.
+- **Serial Console:** `aws ec2 enable-serial-console-access` (per region; only
+  needed for `ec2.sh serial`, not for `console`).
+- **Account plan:** new accounts on the AWS free plan can launch only Free Tier
+  types (`m7i-flex.large`, `c7i-flex.large`, `t3.*`, `t8i.*`); `c7a.*` etc. need
+  the account upgraded to a paid plan. `ec2.sh` defaults to `m7i-flex.large`.
+- **Quota:** 5 vCPU for on-demand standard instances on a new account.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `ec2.sh` | `upload` / `register` / `launch` / `net-plan` / `console` / `serial` / `status` / `terminate` / `cleanup` / `all` (`NET=1 launch`: private IP + public IP + /32 security group); state in `build/ec2.env`, everything tagged `Project=ec2-llm-asm` |
+| `ebs_upload.py` | raw image -> EBS snapshot via the EBS direct APIs using only the AWS CLI (no SDK, S3 or IAM role); zero blocks skipped, 16 parallel PUTs |
+| `bench-linux.sh` | Linux baseline on the same instance type: `launch` / `wait` / `results` / `save` (AMI with prebuilt tools) / `terminate` |
+| `bench/linux-bench.sh` | user-data for that instance: builds llm.asm Phase 1 + llama.cpp, runs both, prints `BENCH|` lines to `/dev/ttyS0`; also runs locally |
+| `first-boot-m7i-flex.large.txt` | COM1 log of the first successful EC2 boot |
+
+## What Nitro looks like from a bare-metal guest
+
+From the kernel's `[hw]` line and the first boots:
+
+```text
+[hw] boot=mb2 acpi=bootloader apic=xapic tsc=cpuid-hv 2400MHz hv=KVMKVMKVM cpus=2/2
+```
+
+- **TSC:** Nitro exposes the hypervisor timing leaf `0x40000010`, so the TSC
+  frequency is exact without a PIT; hypervisor signature `KVMKVMKVM`.
+- **APIC / ACPI:** firmware hands over in xAPIC mode; the MADT is found via the
+  RSDP that GRUB passes as a Multiboot 2 tag (required under UEFI).
+- **Console:** COM1 at I/O `0x3F8` (16550-compatible) is what both
+  `get-console-output` and the Serial Console attach to.
+- **Power:** the guest's ACPI S5 poweroff works (`Client.InstanceInitiatedShutdown`).
+- **Status checks:** the instance reachability check is expected to report
+  `impaired`, since nothing answers on the network interface; harmless unless
+  auto-recovery is configured.
+
+## AMI notes
+
+- Register with `--ena-support` (Nitro instance types refuse AMIs without the
+  attribute, even though no ENA driver is used), `--virtualization-type hvm`,
+  `--architecture x86_64`, `--boot-mode uefi` or `legacy-bios` (the image boots
+  either way).
+- Use `register-image` on an EBS snapshot directly; `import-image` expects a
+  supported OS.
+- Upload: 1255 non-zero 512 KiB blocks (628 MiB) take 60-160 s.
+- A volume restored from a fresh snapshot is lazily loaded from S3, so the
+  first GRUB read of the 614 MiB model dominates boot time (tens of seconds).
+
+## Benchmark: unikernel vs Linux on the same instance type
+
+Same prompt (`Explain how a CPU cache works in 3 concise sentences.`, 25 prompt
+tokens, greedy, 53 generated tokens), same weights, 2 threads, `m7i-flex.large`
+(2 vCPU Xeon Platinum 8488C), us-west-2.
+
+| Mode | Stack | Prefill tok/s | Decode tok/s |
+|---|---|---:|---:|
+| A. unikernel | asm-llm OS on Nitro, no Linux | 42.3 (35.5-44.3) | 27.9 (24.7-31.2) |
+| B. llm.asm on Linux | Ubuntu 24.04 (kernel 7.0 aws), same assembly compute code (Phase 1 ELF) | 27.8 (27.7-27.9) | 20.3 (20.28-20.33) |
+| C. llama.cpp on Linux | Ubuntu 24.04, `b12819`, `GGML_NATIVE=ON`, GGUF Q8_0 | 155.9 ± 1.0 (pp25) | 19.4 ± 0.05 (tg64) |
+
+Median (min-max) of 5 runs; llama.cpp: mean ± stddev of `llama-bench -r 5`.
+A and B were measured with token-by-token prefill, before batched prefill
+landed (2x prefill at 2 threads locally); prefill rows are due for a rerun.
+A was measured on one instance via the Serial Console (`/clear` between runs),
+B and C together on another one ([log](bench-linux-m7i-flex.large.txt)).
+
+Reading the numbers:
+- **B vs C (same OS, different engine):** decode is memory-bound and about
+  equal (llm.asm +4.6%). Prefill is not like-for-like: llama.cpp batches the
+  prompt (GEMM, AVX-512/AMX on Sapphire Rapids), llm.asm runs token-by-token
+  (GEMV, AVX2), hence 5.6x.
+- **A vs B (same code, with vs without Linux):** A's median decode is +37%
+  and prefill +52%, but this is **not conclusive yet**. A and B ran on
+  different hosts of a burstable `-flex` type; A varied by +-12% between runs
+  and its first boot (another host) gave 21.2 tok/s, about B's level, while B
+  was stable to +-0.2%. A clean comparison needs a non-flex type (`c7i.large`
+  / `c7a.large`) and A/B interleaved on the same host class, several instances each.
+- Plausible real effects, to be isolated: 2 MiB identity-mapped pages for
+  weights and KV cache (no TLB misses, no page faults) and no scheduler ticks
+  or interrupts on the compute cores; the README of Phase 2 reports ~10% from
+  huge pages under KVM.
+
+Rerun the Linux side without rebuilding: the saved AMI below has the tools
+prebuilt in `/opt/bench`, so its user-data run skips apt and builds.
+
+## Saved Linux benchmark AMI
+
+`ami-02d299c66185291b5` (`asm-llm-linux-bench-20261127-213108`, us-west-2):
+Ubuntu 24.04 + `/opt/bench/{llm.asm, llama.cpp b12819 build, Qwen3-0.6B-Q8_0.gguf}`.
+One 12 GiB root snapshot (`snap-0acf172aaa9f15d9a`, ~3.5 GiB used), standard
+tier: about $0.2/month. The EBS Snapshots Archive tier would be ~4x cheaper
+per GB but has a 90-day minimum, a per-GB restore fee and a 24-72 h restore,
+which does not pay off at this size:
+`aws ec2 modify-snapshot-tier --snapshot-id snap-0acf172aaa9f15d9a --storage-tier archive`.
+
+To reuse it, launch the AMI with `ec2/bench/linux-bench.sh` as user-data plus
+the unikernel snapshot as a second volume (for `model.asmbin`), as
+`ec2/bench-linux.sh launch` does with the stock Ubuntu AMI.
+
+Rerun the Linux side: `ec2/bench-linux.sh launch && ec2/bench-linux.sh wait &&
+ec2/bench-linux.sh results`.
+
+## TCP/IP over ENA
+
+```bash
+IP=$(ec2/ec2.sh net-plan)            # subnet + free private IP; SG open to this host's /32 (tcp/7777, icmp)
+make os os-disk MODEL=none CMDLINE="net=echo ip=$IP"     # 13 MiB model-free image
+ec2/ec2.sh upload && ec2/ec2.sh register && NET=1 ec2/ec2.sh launch
+ping <public-ip>; echo hi | nc -q 2 <public-ip> 7777    # echo server
+make os-disk CMDLINE="net=chat ip=$IP"                  # same, with the model: chat over nc
+ec2/ec2.sh cleanup                                       # also deletes the security group
+```
+
+The image bakes the private IP into the kernel cmdline, and `launch` assigns
+the same address to the instance, so no DHCP client is needed. Replies go to
+the source MAC of each received frame (the VPC router), so no ARP resolver is
+needed either; the stack only answers ARP for its own address.
+
+What it took on `m7i-flex.large` (kernel log):
+
+```text
+[ena] found bdf=0x00002700 bar0=0xC8700000 bar2=0x00000002A2000000 ver=0x0000000A
+[ena] features=0x942059F6 mtu=0x00002400
+[ena] llq=00000001
+[ena] queues up (TX 32, RX 32)
+[net] nic=ena mac=02:ff:e6:e0:5c:19 ip=172.31.16.100 tcp=7777
+```
+
+- ENA is on **bus 0x27**, behind several levels of Amazon PCIe bridges
+  (`1D0F:0200`); a bus-0 scan does not find it.
+- The firmware **leaves the ENA BARs unassigned** (BAR0 = 0, BAR2 = 64-bit
+  prefetchable at 0): the kernel places them at the start of the parent
+  bridge's memory window (`0xC8700000`) and prefetchable window
+  (`0x2_A2000000`, above 4 GiB).
+- The driver follows the iPXE ENA driver's documented hardware quirks:
+  host info page before CREATE_CQ, MSI-X vector `0xFFFFFFFF`, completions
+  out of order, RX ring kept completely full (newer hardware hashes packets
+  onto ring portions), and **LLQ for TX** (newer hardware requires it).
+- Fatal errors halt instead of powering off (unless `shutdown=1`), otherwise
+  the instance terminates itself and takes the console log with it.
+- Results: ping 30 ms RTT; 1 MiB echoed byte-identically over the internet
+  in ~3 s (64 KiB window); chat: prefill 62 tok/s (batched, vs 29 before),
+  decode ~20 tok/s on 2 vCPUs.
+
+## Local testing
+
+```bash
+make os
+tests/qemu/hw_matrix.sh                 # TSC / APIC / ACPI bring-up matrix (stub model)
+tests/qemu/infer_compare.sh             # greedy tokens vs git REF: MB1, x2APIC, no PIT, UEFI disk, BIOS disk
+tests/qemu/net_test.sh                  # virtio-net: 1 MiB echo, reconnects, chat over nc
+make os-disk CMDLINE='prompt="Hello" shutdown=1' && make os-run-uefi SMP=4 RAM=8G
+```
+
+`make os-run-uefi` approximates Nitro: q35, OVMF, root disk on NVMe.
+
+## Roadmap
+
+- Rerun A/B on EC2 with batched prefill, on non-flex instances
+  (`c7i.large` / `c7a.large`, paid plan) for stable numbers.
+- Network: DHCP instead of a baked-in IP, several concurrent clients (with
+  batched decode), window scaling, WC mapping of the LLQ BAR, an HTTP
+  endpoint instead of the raw line protocol, authentication / TLS before
+  exposing it beyond a single /32.

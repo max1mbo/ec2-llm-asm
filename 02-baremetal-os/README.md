@@ -143,6 +143,29 @@ qm terminal 250
 
 ---
 
+### Option D: Raw GPT Disk Image (UEFI, EC2-style NVMe boot)
+
+Builds a whole-GiB raw disk (`build/asm-llm-os.img`) with an EFI System Partition holding GRUB, the kernel and the model. GRUB boots the kernel via **Multiboot 2**, which hands over the ACPI RSDP (required under UEFI, where the RSDP is not in the BIOS area). The image maps 1:1 onto an EBS volume. Needs `gdisk` (`sgdisk`), `mtools` and `grub-efi-amd64-bin`; no root, no loop mounts. If `grub-pc-bin` is installed, legacy BIOS GRUB is added too, so the same image boots in both EC2 boot modes (`uefi` and `legacy-bios`).
+
+```bash
+make os-disk MODEL=models/qwen3-0.6b-q8_0.asmbin CMDLINE='prompt="Hello" shutdown=1'
+make os-run-uefi SMP=8     # OVMF + q35 + root disk on NVMe (like EC2 Nitro)
+make os-run-bios-disk SMP=8  # same image, SeaBIOS legacy boot
+```
+
+Right after SMP bring-up the kernel prints one platform diagnostics line (on EC2 it is visible via `aws ec2 get-console-output`):
+
+```text
+[hw] boot=mb2 acpi=bootloader apic=xapic tsc=kvmclock 3693MHz hv=KVMKVMKVM cpus=16/16
+```
+
+| Field | Values |
+|---|---|
+| `boot` | `mb1` (QEMU `-kernel`, GRUB `multiboot`) / `mb2` (GRUB `multiboot2`) |
+| `acpi` | RSDP source: `bootloader` (MB2 tag) / `bios` (EBDA + `0xE0000` scan) / `none` (broadcast INIT-SIPI fallback) |
+| `apic` | `xapic` (MMIO) / `x2apic` (MSR; used automatically if firmware left x2APIC on) |
+| `tsc` | TSC frequency source: `cpuid-hv` (leaf `0x40000010`) > `kvmclock` > `cpuid-15` > `pit` > `default!` (assumed 2.0 GHz: timings wrong) |
+
 ## Interactive Multi-Turn Chat & Kernel Cmdline
 
 ### Interactive Console (`asm-llm>`)
@@ -187,6 +210,12 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `taps=0\|1` | `0` | qwen35 kernel only: print one `TAP` line (f64 sum, sum of abs, sum of squares, first 8 values) per layer and position, for comparison with a reference via `scripts/diff_taps.py` |
 | `logits=0\|1` | `0` | qwen35 kernel only: print the top-5 logits (`LG id:f32bits`) of every sampled token |
 | `batch=N` | `32` | Prefill chunk size (`0`/`1` = token by token); batched prefill is bit-identical |
+| `x2apic=0\|1` | `0` | Force x2APIC (MSR) mode on all cores (testing; auto-detected otherwise) |
+| `net=echo\|chat` | off | TCP/IP: `echo` = model-free TCP echo server (no model module needed); `chat` = the REPL also serves one TCP client (input + mirrored output) |
+| `ip=a.b.c.d` | none | Static IPv4 address (required with `net=`) |
+| `port=N` | `7777` | TCP port |
+
+Both `key="a b"` and GRUB's re-quoted `"key=a b"` forms are accepted.
 
 ---
 
@@ -194,15 +223,16 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 
 Phase 2 compiles the exact same `shared/math.asm`, `shared/matmul.asm`, `shared/tokenizer.asm`, and `shared/transformer.asm` with `-DBARE_METAL -DFAST_Q8=$(FAST_Q8)` and pairs them with 4,167 lines of bare-metal OS code:
 
-- **Boot & Long Mode (`boot.asm`, `linker.ld`):** verifies Multiboot 1 magic (`0x2BADB002`), zeroes `.bss`, builds 4-level 2 MiB huge-page identity tables covering `0..4 GiB` (with `0xFE000000..0xFFFFFFFF` marked Strong Uncacheable for Local APIC MMIO), enters 64-bit Long Mode, installs a 32-entry exception IDT, verifies `XSAVE + AVX + AVX2 + FMA + F16C` via CPUID, and initializes `CR0`/`CR4`/`XCR0=7`/`MXCSR`.
+- **Boot & Long Mode (`boot.asm`, `linker.ld`):** carries both Multiboot 1 and Multiboot 2 headers (an MB2 boot is normalized into the MB1 info layout, keeping the ACPI RSDP tag), zeroes `.bss`, builds 4-level 2 MiB huge-page identity tables covering `0..4 GiB` (with `0xFE000000..0xFFFFFFFF` marked Strong Uncacheable for Local APIC MMIO), enters 64-bit Long Mode, installs a 32-entry exception IDT, verifies `XSAVE + AVX + AVX2 + FMA + F16C` via CPUID, and initializes `CR0`/`CR4`/`XCR0=7`/`MXCSR`.
 - **Zero-Copy Weights & Physical Arena (`runtime.asm`):** binds the `.asmbin` (v2 FP16 scales or v1 FP32 scales) Multiboot module directly at its physical address (validating `"ASML"` magic) and carves the 449 MiB KV-cache + scratch arena from the largest usable Multiboot memory-map region, zeroing it with AVX2.
-- **Bare-Metal SMP (`smp.asm`):** parses ACPI RSDP -> RSDT/XSDT -> MADT (`"APIC"`) with a Local APIC broadcast fallback, installs a position-independent 16->32->64-bit trampoline at `0x8000`, wakes all AP cores via Local APIC `INIT-SIPI-SIPI`, enables AVX2/FMA/MXCSR identically on every core, and dispatches both `matmul_q8_0` and `gqa_attn_range` (`FAST_Q8=1`) with a lock-free cache-line-isolated spin-barrier.
+- **Bare-Metal SMP (`smp.asm`):** parses ACPI RSDP (Multiboot 2 tag, else BIOS-area scan) -> RSDT/XSDT -> MADT (`"APIC"`) with a Local APIC broadcast fallback, drives the Local APIC in xAPIC (MMIO) or x2APIC (MSR) mode, installs a position-independent 16->32->64-bit trampoline at `0x8000`, wakes all AP cores via Local APIC `INIT-SIPI-SIPI`, enables AVX2/FMA/MXCSR identically on every core, and dispatches both `matmul_q8_0` and `gqa_attn_range` (`FAST_Q8=1`) with a lock-free cache-line-isolated spin-barrier.
+- **Networking (`pci.asm`, `virtio_net.asm`, `ena.asm`, `net.asm`):** PCI config mechanism #1 over all 256 buses, BAR decoding and assignment inside the parent bridge window, UC/WC MMIO mapping (extra page directories above 4 GiB); polled virtio-net (QEMU) and Amazon ENA (EC2 Nitro, LLQ TX) drivers; a single-connection TCP server with ARP replies, ICMP echo, MSS, go-back-N retransmission and FIN in both directions.
 - **Hardware Drivers (`drivers.asm`):**
   - **COM1 Serial (`0x3F8`, 115200 8N1):** raw UTF-8 TX and RX.
   - **UEFI framebuffer console (`fbcon.asm`):** on UEFI boots, the 80x25 cells are kept in a shadow buffer and painted onto the GOP framebuffer passed by GRUB (Multiboot 1 video flag, 24/32 bpp). Only changed cells are repainted.
   - **80x25 Color VGA (`0xB8000`):** colored boot banner, hardware scrolling, batched CRTC cursor updates, and UTF-8 decoding with Cyrillic-to-ASCII fallback on VGA while streaming raw UTF-8 to COM1.
   - **PS/2 Keyboard (`0x60`/`0x64`):** scancode set 1 to ASCII (Shift, Backspace, Enter).
-  - **PIT Channel 2 + RDTSC:** 20 ms hardware PIT calibration for accurate nanosecond boot/prefill/decode profiling.
+  - **TSC timer:** TSC frequency from CPUID `0x40000010`, KVM pvclock, CPUID `0x15`, or a 20 ms PIT channel-2 calibration (with presence check and timeout), in that order; all delays are TSC-based, so no i8254 is required.
   - **ACPI Poweroff:** QEMU/Bochs ACPI S5 ports (`0x604`, `0xB004`, `0x4004`) plus `isa-debug-exit` fallback.
 
 ---

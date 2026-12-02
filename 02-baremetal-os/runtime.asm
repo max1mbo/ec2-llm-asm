@@ -24,6 +24,8 @@ extern _kernel_end
 extern console_write
 extern timer_ns
 
+extern g_net_mode
+extern tcp_write
 section .text
 
 global mem_init
@@ -528,9 +530,22 @@ sys_munmap:
 ; Routes stdout/stderr directly to our bare-metal console (COM1 + VGA).
 ; ----------------------------------------------------------------------------
 sys_write_all:
+    push    rsi
+    push    rdx
+    sub     rsp, 8
     mov     rdi, rsi
     mov     rsi, rdx
     call    console_write
+    add     rsp, 8
+    pop     rdx
+    pop     rsi
+    ; net=chat: mirror all program output to the TCP client
+    cmp     dword [rel g_net_mode], 2
+    jne     .done
+    mov     rdi, rsi
+    mov     rsi, rdx
+    call    tcp_write
+.done:
     xor     eax, eax
     ret
 

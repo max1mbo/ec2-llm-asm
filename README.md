@@ -9,6 +9,8 @@
 
 </div>
 
+> **This fork (`ec2-llm-asm`)** adapts the bare-metal OS (Phase 2) to boot directly as an AWS EC2 Nitro instance: UEFI + Multiboot 2 boot, x2APIC, PIT-free TSC timing, a raw GPT disk image for EBS, and a bare-metal TCP/IP stack (virtio-net, ENA) for chat over the network. See **[ec2/](ec2/README.md)**. It also adds bit-identical batched prefill to the shared engine (Phase 1 and 2).
+
 ---
 
 ## Projects

@@ -1,0 +1,26 @@
+BENCH|step|50.39|start
+BENCH|sys|cpu|Intel(R) Xeon(R) Platinum 8488C
+BENCH|sys|nproc|2|threads|2
+BENCH|sys|mem_mib|7776
+BENCH|sys|kernel|7.0.0-1018-aws
+BENCH|sys|boot|
+BENCH|step|50.40|packages ready
+BENCH|model|asmbin|643469504|sha256|14dc92c18dfd4182
+BENCH|build|asm-llm|2eb794c|14712 B
+BENCH|step|50.91|asm-llm ready
+BENCH|build|llama.cpp|b12819|16M
+BENCH|step|50.91|llama.cpp ready
+BENCH|model|gguf|639446688
+BENCH|step|50.92|gguf ready
+BENCH|run|asm-llm-linux|1|prefill_tps|27.66|decode_tps|20.28
+BENCH|text|asm-llm-linux|A CPU cache is a small amount of memory used to store frequently accessed data and instructions. It helps speed up processing by storing data that is likely to be used again. The cache is organized in
+BENCH|run|asm-llm-linux|2|prefill_tps|27.80|decode_tps|20.33
+BENCH|run|asm-llm-linux|3|prefill_tps|27.82|decode_tps|20.29
+BENCH|run|asm-llm-linux|4|prefill_tps|27.69|decode_tps|20.30
+BENCH|run|asm-llm-linux|5|prefill_tps|27.90|decode_tps|20.33
+BENCH|step|68.31|asm-llm bench done
+BENCH|run|llama.cpp|pp25|avg_tps|155.860162|stddev|1.045004
+BENCH|run|llama.cpp|tg64|avg_tps|19.427422|stddev|0.049444
+BENCH|step|86.30|llama.cpp bench done
+BENCH|disk|root_used|3.5G|work|906M
+BENCH_DONE

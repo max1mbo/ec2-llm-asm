@@ -44,6 +44,22 @@
 %define MB_MOD_END          4
 %define MB_MOD_STRING       8
 
+; --- Multiboot 2 ---
+%define MB2_HEADER_MAGIC    0xE85250D6
+%define MB2_BOOTLOADER_MAGIC 0x36D76289
+%define MB2_TAG_END         0
+%define MB2_TAG_CMDLINE     1
+%define MB2_TAG_MODULE      3
+%define MB2_TAG_BASIC_MEM   4
+%define MB2_TAG_MMAP        6
+%define MB2_TAG_ACPI_OLD    14
+%define MB2_TAG_ACPI_NEW    15
+
+; --- ACPI RSDP source (g_acpi_src) ---
+%define ACPI_SRC_NONE       0
+%define ACPI_SRC_BIOS       1               ; EBDA / 0xE0000 scan
+%define ACPI_SRC_BOOTLOADER 2               ; Multiboot 2 ACPI tag
+
 ; --- Serial COM1 (0x3F8, 115200 8N1) ---
 %define COM1_PORT           0x3F8
 %define COM1_IER            0x3F9
@@ -91,6 +107,13 @@
 %define PIT_CMD             0x43
 %define PIT_PORT_B          0x61
 %define PIT_FREQ_HZ         1193182
+
+; --- TSC frequency source (g_tsc_src) ---
+%define TSC_SRC_DEFAULT     0               ; assumed 2.0 GHz (inaccurate)
+%define TSC_SRC_HVLEAF      1               ; CPUID 0x40000010
+%define TSC_SRC_KVMCLOCK    2               ; KVM pvclock MSR
+%define TSC_SRC_CPUID15     3               ; CPUID 0x15 crystal ratio
+%define TSC_SRC_PIT         4               ; i8254 channel 2 calibration
 
 ; --- Local APIC MMIO ---
 %define APIC_DEFAULT_BASE   0xFEE00000
