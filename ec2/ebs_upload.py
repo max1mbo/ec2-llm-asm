@@ -8,7 +8,10 @@ direct APIs, using only the AWS CLI (no SDK, no coldsnap, no S3, no IAM role).
 All-zero blocks are skipped: blocks never written to a snapshot without a
 parent read back as zeros. Prints the snapshot ID on stdout; progress on stderr.
 
-Usage: ebs_upload.py <image> [--jobs N] [--description TEXT] [--tag Key=Value ...]
+With --raw the file is a plain binary (a model volume: the .asmbin from LBA 0)
+of any size: the volume is rounded up to whole GiB and the tail reads as zeros.
+
+Usage: ebs_upload.py <image> [--raw] [--jobs N] [--description TEXT] [--tag Key=Value ...]
        ebs_upload.py <image> --dry-run      # only count / checksum blocks
 """
 import argparse
@@ -80,13 +83,14 @@ def main():
     ap.add_argument("--description", default="asm-llm OS disk")
     ap.add_argument("--tag", action="append", default=[])
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--raw", action="store_true", help="any size: round the volume up to whole GiB")
     a = ap.parse_args()
 
     size = os.path.getsize(a.image)
-    if size % GiB:
-        sys.exit(f"error: image size {size} is not a whole number of GiB")
-    size_gib = size // GiB
-    total = size // BLOCK
+    if size % GiB and not a.raw:
+        sys.exit(f"error: image size {size} is not a whole number of GiB (--raw for a plain file)")
+    size_gib = (size + GiB - 1) // GiB
+    total = (size + BLOCK - 1) // BLOCK
 
     if a.dry_run:
         n = sum(1 for _ in scan_blocks(a.image))

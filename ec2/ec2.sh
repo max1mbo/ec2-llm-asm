@@ -4,6 +4,11 @@
 #
 #   ec2/ec2.sh upload      raw disk image -> EBS snapshot (EBS direct APIs via aws CLI)
 #   ec2/ec2.sh register    snapshot -> AMI (hvm, x86_64, ENA flag, boot mode)
+#   ec2/ec2.sh model-upload   MODEL (.asmbin) -> its own EBS snapshot, the file as
+#                          a plain binary from LBA 0; launch attaches it as a
+#                          second volume and the kernel reads the model from it
+#                          over NVMe (boot image: make os-disk MODEL=none)
+#   ec2/ec2.sh model-delete   delete that snapshot (cleanup keeps it)
 #   ec2/ec2.sh launch      AMI -> instance (no public IP, no key pair)
 #   ec2/ec2.sh net-plan    pick subnet + private IP, security group open to
 #                          this machine's public IP /32 only (TCP PORT, ICMP)
@@ -19,7 +24,8 @@
 # Every resource is tagged Project=ec2-llm-asm so it is easy to find & delete.
 #
 # Env: AWS_PROFILE (default: default), AWS_REGION (default: profile region),
-#      IMG (default: build/asm-llm-os.img), INSTANCE_TYPE (default: m7i-flex.large),
+#      IMG (default: build/asm-llm-os.img), MODEL (for model-upload),
+#      INSTANCE_TYPE (default: m7i-flex.large),
 #      BOOT_MODE (uefi | legacy-bios, default: uefi), NET (0|1), PORT (7777)
 # ============================================================================
 set -euo pipefail
@@ -67,6 +73,31 @@ cmd_upload() {
     log "waiting for $snap to become available ..."
     aws ec2 wait snapshot-completed --snapshot-ids "$snap"
     log "snapshot: $snap"
+}
+
+cmd_model_upload() {
+    [[ -f "${MODEL:-}" ]] || die "set MODEL=path/to/model.asmbin"
+    [[ "$(head -c 4 "$MODEL")" == ASML ]] || die "$MODEL is not an .asmbin"
+    local name
+    name="asm-llm-model-$(basename "$MODEL" .asmbin)"
+    log "uploading $MODEL as a plain-binary volume snapshot ($name) ..."
+    local snap
+    snap=$(python3 -I "$ROOT/ec2/ebs_upload.py" "$MODEL" --raw --jobs 16 \
+        --description "asm-llm model $(basename "$MODEL") (raw .asmbin from LBA 0)" \
+        --tag "$TAG_KEY=$TAG_VAL" --tag "Name=$name")
+    [[ "$snap" == snap-* ]] || die "unexpected upload output: $snap"
+    save_state MODEL_SNAPSHOT_ID "$snap"
+    log "waiting for $snap to become available ..."
+    aws ec2 wait snapshot-completed --snapshot-ids "$snap"
+    log "model snapshot: $snap"
+}
+
+cmd_model_delete() {
+    load_state
+    [[ -n "${MODEL_SNAPSHOT_ID:-}" ]] || { log "no model snapshot in state"; return 0; }
+    log "deleting model snapshot $MODEL_SNAPSHOT_ID ..."
+    aws ec2 delete-snapshot --snapshot-id "$MODEL_SNAPSHOT_ID"
+    save_state MODEL_SNAPSHOT_ID ""
 }
 
 cmd_register() {
@@ -144,9 +175,15 @@ cmd_launch() {
     else
         log "launching $INSTANCE_TYPE from $AMI_ID in $subnet (no public IP, no key pair) ..."
     fi
+    local bdm=()
+    if [[ -n "${MODEL_SNAPSHOT_ID:-}" ]]; then
+        log "model volume from $MODEL_SNAPSHOT_ID"
+        bdm=(--block-device-mappings "DeviceName=/dev/sdf,Ebs={SnapshotId=$MODEL_SNAPSHOT_ID,VolumeType=gp3,DeleteOnTermination=true}")
+    fi
     local iid
     iid=$(aws ec2 run-instances \
         --image-id "$AMI_ID" \
+        "${bdm[@]}" \
         --instance-type "$INSTANCE_TYPE" \
         --count 1 \
         --network-interfaces "$nic" \
@@ -226,6 +263,7 @@ cmd_cleanup() {
         log "deleting security group $NET_SG ..."
         aws ec2 delete-security-group --group-id "$NET_SG" && save_state NET_SG ""
     fi
+    [[ -n "${MODEL_SNAPSHOT_ID:-}" ]] && log "kept model snapshot $MODEL_SNAPSHOT_ID (ec2/ec2.sh model-delete)"
     log "remaining resources tagged $TAG_KEY=$TAG_VAL:"
     aws resourcegroupstaggingapi get-resources --tag-filters "Key=$TAG_KEY,Values=$TAG_VAL" \
         --query 'ResourceTagMappingList[].ResourceARN' --output text
@@ -234,6 +272,8 @@ cmd_cleanup() {
 case "${1:-}" in
     upload)    cmd_upload ;;
     register)  cmd_register ;;
+    model-upload) cmd_model_upload ;;
+    model-delete) cmd_model_delete ;;
     launch)    cmd_launch ;;
     net-plan)  cmd_net_plan ;;
     console)   cmd_console ;;
@@ -242,5 +282,5 @@ case "${1:-}" in
     terminate) cmd_terminate ;;
     cleanup)   cmd_cleanup ;;
     all)       cmd_upload; cmd_register; cmd_launch ;;
-    *) sed -n '2,20p' "$0"; exit 1 ;;
+    *) sed -n '2,/^set -euo/p' "$0" | sed '$d'; exit 1 ;;
 esac

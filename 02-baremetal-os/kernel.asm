@@ -102,6 +102,7 @@ global pick_next_token
 global opt_think
 global opt_temp
 extern http_serve
+extern nvme_load_model
 
 extern g_boot_proto
 extern g_acpi_src
@@ -208,7 +209,7 @@ kernel_main:
     mov     r13, [rel g_uefi_model_base] ; r13 = model base
     mov     r14, [rel g_uefi_model_size]
     test    r14, r14
-    jz      .err_no_module
+    jz      .try_nvme
     add     r14, r13                    ; r14 = model end
     jc      .err_no_module
     jmp     .have_module
@@ -217,10 +218,10 @@ kernel_main:
     ; Locate .asmbin Multiboot module (flags bit 3 = 0x08, mods_count >= 1)
     mov     eax, [r12 + MBI_FLAGS]
     test    eax, 0x08
-    jz      .err_no_module
+    jz      .try_nvme
     mov     eax, [r12 + MBI_MODS_COUNT]
     test    eax, eax
-    jz      .err_no_module
+    jz      .try_nvme
 
     mov     eax, [r12 + MBI_MODS_ADDR]  ; ptr to first mb_module_t
     mov     r13d, [rax + MB_MOD_START]  ; r13 = mod_start
@@ -245,6 +246,27 @@ kernel_main:
     call    mem_init
     test    rax, rax
     js      .err_oom
+    jmp     .mem_ready
+
+    ; No model from the boot loader: read it from an NVMe namespace that holds
+    ; the .asmbin as a plain binary (nvme.asm; on EC2 a second EBS volume).
+.try_nvme:
+    mov     rdi, r12
+    xor     esi, esi
+    xor     edx, edx
+    call    mem_init
+    test    rax, rax
+    js      .err_oom
+    call    nvme_load_model
+    test    rax, rax
+    jz      .err_no_module
+    mov     r13, rax                    ; model base
+    lea     r14, [rax + rdx]            ; model end
+    mov     [rel g_mod_start], r13
+    mov     [rel g_mod_end], r14
+    mov     [rel g_mod_size], rdx
+    mov     r15, rdx                    ; model size (model_init)
+.mem_ready:
 
     ; High-memory diagnostics: UEFI boots only (the path that places the model
     ; and heap above 4 GiB). Multiboot boots go straight on to SMP + model.
@@ -2549,7 +2571,7 @@ msg_err_avx2:   db "[FATAL] CPU lacks SSE2/FXSR (not an x86-64 CPU?)", 10, 0
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
 %endif
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
-msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
+msg_err_mod:    db "[FATAL] No model: no .asmbin Multiboot module (-initrd model.asmbin) and no NVMe namespace with one at LBA 0", 10, 0
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 %ifdef QWEN35
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G, or -m 4G for the 2B model)", 10, 0

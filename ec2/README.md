@@ -205,6 +205,31 @@ What it took on `m7i-flex.large` (kernel log):
   in ~3 s (64 KiB window); chat: prefill 62 tok/s (batched, vs 29 before),
   decode ~20 tok/s on 2 vCPUs.
 
+## Model on its own volume (NVMe)
+
+The boot image and the model are separate EBS snapshots: the AMI holds only
+GRUB and the kernel (`MODEL=none`, uploaded in seconds, rebuilt per kernel
+change), the model snapshot holds the `.asmbin` itself as a plain binary from
+LBA 0 - no partition table, no file system - and is uploaded once per model.
+`launch` attaches it as a second gp3 volume.
+
+```bash
+MODEL=models/qwen3-0.6b-q8_0.asmbin ec2/ec2.sh model-upload   # once per model
+make os os-disk MODEL=none CMDLINE="net=http ip=$IP ctx=8192"  # kernel only
+ec2/ec2.sh upload && ec2/ec2.sh register && NET=1 ec2/ec2.sh launch
+ec2/ec2.sh cleanup        # keeps the model snapshot; ec2/ec2.sh model-delete
+```
+
+When the boot loader passes no model, the kernel (`nvme.asm`) enables each
+NVMe controller in turn (on Nitro every EBS volume is one, the boot volume
+included), identifies namespace 1, reads LBA 0, and reads the first one that
+starts with the `.asmbin` magic in full: polled admin + one I/O queue pair,
+32 reads of up to 1 MiB (or MDTS) in flight via PRP lists, by DMA straight
+into the model buffer; the size comes from the header. Other controllers are
+disabled again. A volume restored from a snapshot is loaded lazily from S3,
+so the first boot reads at the snapshot's hydration rate, a stopped and
+restarted instance at gp3 speed.
+
 ## Local testing
 
 ```bash
@@ -212,6 +237,10 @@ make os
 tests/qemu/hw_matrix.sh                 # TSC / APIC / ACPI bring-up matrix (stub model)
 tests/qemu/infer_compare.sh             # greedy tokens vs git REF: MB1, x2APIC, no PIT, UEFI disk, BIOS disk
 tests/qemu/net_test.sh                  # virtio-net: 1 MiB echo, reconnects, chat over nc
+# model from NVMe: the .asmbin padded to whole MiB as a raw drive, no -initrd
+cp model.asmbin /tmp/m.img && truncate -s %1M /tmp/m.img
+qemu-system-x86_64 -enable-kvm -cpu host -m 4G -smp 4 -kernel build/asm-llm-os.elf \
+    -drive file=/tmp/m.img,if=none,id=m,format=raw,readonly=on -device nvme,drive=m,serial=m0 -nographic
 make os-disk CMDLINE='prompt="Hello" shutdown=1' && make os-run-uefi SMP=4 RAM=8G
 ```
 
