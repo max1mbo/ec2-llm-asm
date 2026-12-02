@@ -2773,8 +2773,10 @@ fb_qk:
     pop     rbx
     ret
 
-; Causal attention of item u = b * fb_items + j (j: a query head, or a pair
-; of heads with ga_pair) into BATT[b], scores in this thread's rows
+; Causal attention of item u = j * B + b (j: a query head, or a pair of
+; heads with ga_pair; b: token) into BATT[b], scores in this thread's rows.
+; Head-major: a thread's chunk is consecutive tokens of one KV head, which
+; re-read the same cached K / V rows (from L2 instead of L3 each time).
 fb_attn:
     push    rbx
     push    rbp
@@ -2796,16 +2798,9 @@ fb_attn:
     jae     .done
     mov     rax, r12
     xor     edx, edx
-    div     qword [rel fb_items]
-    mov     r14, rax                    ; b
-    mov     r15, rdx                    ; j0
-    mov     rbp, r13
-    sub     rbp, r12
-    add     rbp, r15                    ; j1 = min(items, j0 + end - u)
-    cmp     rbp, [rel fb_items]
-    jbe     .j1
-    mov     rbp, [rel fb_items]
-.j1:
+    div     qword [rel bb_n]
+    mov     r15, rax                    ; j
+    mov     r14, rdx                    ; b
     mov     rax, [rbx + CTX_Q_DIM]
     add     rax, [rbx + CTX_KV_DIM]
     add     rax, [rbx + CTX_KV_DIM]
@@ -2823,11 +2818,10 @@ fb_attn:
     add     rsi, r14                    ; pos0 + b
     mov     rdx, [rel fb_packed]
     mov     rcx, r15
-    mov     r8,  rbp
+    lea     r8,  [r15 + 1]
     mov     r9,  rsp
     call    gqa_attn_range_x
-    add     r12, rbp
-    sub     r12, r15
+    inc     r12
     jmp     .lp
 .done:
     add     rsp, 40
