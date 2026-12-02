@@ -104,6 +104,23 @@ sys_mmap_anon:
     ret
 
 ; ----------------------------------------------------------------------------
+; void *sys_mmap_anon_populate(uint64 size): sys_mmap_anon with MAP_POPULATE,
+; for the KV cache arena: the kernel zeroes it here, not page by page (2 MB
+; THP pages: ~900 MB of a 4K-context Qwen3-0.6B cache) inside the first prefill
+; ----------------------------------------------------------------------------
+global sys_mmap_anon_populate
+sys_mmap_anon_populate:
+    mov     rsi, rdi            ; length
+    xor     edi, edi            ; addr = NULL
+    mov     edx, PROT_RW
+    mov     r10d, MAP_PRIV_ANON | MAP_POPULATE
+    mov     r8, -1              ; fd = -1
+    xor     r9d, r9d            ; offset = 0
+    mov     eax, SYS_mmap
+    syscall
+    ret
+
+; ----------------------------------------------------------------------------
 ; int64 sys_munmap(void *addr, uint64 size)
 ; ----------------------------------------------------------------------------
 sys_munmap:

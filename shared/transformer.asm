@@ -58,6 +58,9 @@ extern sys_fstat
 extern sys_mmap_file
 %endif
 extern sys_mmap_anon
+%ifndef BARE_METAL
+extern sys_mmap_anon_populate
+%endif
 extern sys_munmap
 
 extern init_rope_freqs
@@ -734,9 +737,14 @@ model_init:
 %endif
     mov     [rbx + CTX_ARENA_SIZE], rbp
 
-    ; Allocate arena via anonymous mmap
+    ; Allocate arena via anonymous mmap (Linux: prefaulted, see
+    ; sys_mmap_anon_populate; the bare-metal heap has no page faults)
     mov     rdi, rbp
+%ifdef BARE_METAL
     call    sys_mmap_anon
+%else
+    call    sys_mmap_anon_populate
+%endif
     test    rax, rax
     js      .err_arena
     mov     [rbx + CTX_ARENA_BASE], rax
@@ -838,7 +846,11 @@ model_init:
     mov     rdi, [rbx + CTX_MAX_SEQ]
     shl     rdi, 3
     imul    rdi, rdi, MAX_THREADS
+%ifdef BARE_METAL
     call    sys_mmap_anon
+%else
+    call    sys_mmap_anon_populate
+%endif
     test    rax, rax
     js      .bb_noscr
     mov     [rbx + CTX_BB_SCR], rax
