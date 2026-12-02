@@ -214,6 +214,9 @@ LBA 0 - no partition table, no file system - and is uploaded once per model.
 `launch` attaches it as a second gp3 volume.
 
 ```bash
+# the header's max_seq_len caps ctx= (exporter default 4096; Qwen3 is trained for 32K)
+python3 scripts/export_weights.py --model-dir models/qwen3-0.6b-bf16 \
+    --out models/qwen3-0.6b-q8_0.asmbin --scale-dtype fp16 --max-seq-len 32768
 MODEL=models/qwen3-0.6b-q8_0.asmbin ec2/ec2.sh model-upload   # once per model
 make os os-disk MODEL=none CMDLINE="net=http ip=$IP ctx=8192"  # kernel only
 ec2/ec2.sh upload && ec2/ec2.sh register && NET=1 ec2/ec2.sh launch
@@ -245,6 +248,10 @@ make os-disk CMDLINE='prompt="Hello" shutdown=1' && make os-run-uefi SMP=4 RAM=8
 ```
 
 `make os-run-uefi` approximates Nitro: q35, OVMF, root disk on NVMe.
+
+Known issue: the legacy BIOS path (SeaBIOS + GRUB i386-pc from an NVMe
+disk) prints nothing with 3 GiB of RAM or more in QEMU, the same image
+boots with 2 GiB; EC2 boots UEFI.
 
 ## Roadmap
 

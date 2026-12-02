@@ -2290,7 +2290,7 @@ e_method:       db "only GET and POST", 0
 e_not_found:    db "not found: POST /v1/chat/completions, GET /v1/models", 0
 e_messages:     db "messages is required", 0
 e_bad_messages: db "messages: malformed JSON or no system/user/assistant message", 0
-e_too_long:     db "the prompt does not fit the context (boot with a larger ctx=)", 0
+e_too_long:     db "the prompt does not fit the context (boot with a larger ctx=; the model header caps it: export with --max-seq-len)", 0
 
 m_ready1:       db "[http] OpenAI-compatible API on port ", 0
 m_ready2:       db ": POST /v1/chat/completions, GET /v1/models (model ", 0

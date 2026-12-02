@@ -76,8 +76,12 @@ EOF
 GRUB_MODS="part_gpt fat multiboot2 normal serial terminal search search_fs_file configfile echo"
 
 # --- UEFI GRUB ---
+# --install-modules: only these modules (and their dependencies) go into the
+# image's memdisk - without it every module is embedded (~11 MiB instead of ~1).
+# efi_gop: multiboot2 hands the kernel the UEFI framebuffer (fbcon)
 grub-mkstandalone -O x86_64-efi -o "$WORK/BOOTX64.EFI" \
-    --modules="$GRUB_MODS" \
+    --modules="$GRUB_MODS efi_gop" --install-modules="$GRUB_MODS efi_gop" \
+    --locales= --fonts= --themes= \
     "boot/grub/grub.cfg=$WORK/embed.cfg"
 
 # --- ESP (FAT32) as a standalone image, then spliced into the disk ---
