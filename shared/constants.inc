@@ -277,7 +277,7 @@
 
 ; --- Batched prefill ---
 %define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
-%define PREFILL_MAX_K       4096        ; max matmul K for the batched path
+%define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
 ; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
 %define Q8B_XQ_STRIDE       (PREFILL_MAX_K + 64)
 %define Q8B_XS_STRIDE       ((PREFILL_MAX_K / 32) * 4 + 64)
