@@ -60,6 +60,15 @@ default rel
 %ifndef FAST_Q8
 %define FAST_Q8 1
 %endif
+; VNNI=0 (make VNNI=0): leave the AVX512-VNNI batched kernel out of the build
+%ifndef VNNI
+%define VNNI 1
+%endif
+%if AVX1 == 0 && VNNI
+%define HAVE_VNNI 1
+%else
+%define HAVE_VNNI 0
+%endif
 
 %include "isa.inc"
 
@@ -1111,7 +1120,7 @@ align 16
     pop     rbx
     ret
 
-%if AVX1 == 0
+%if HAVE_VNNI
 ; ----------------------------------------------------------------------------
 ; AVX512-VNNI batched path (g_vnni != 0, K % 128 == 0)
 ;
@@ -1124,7 +1133,10 @@ align 16
 ;     final reduction tree are the same ops -> bit-identical results.
 ; Register tile: 2 rows x 4 tokens (16 zmm accumulators); biased weights and
 ; expanded row scales are built once per row and reused by the 4 tokens.
-; Token tails (q8b_n % 4) run 3/2/1-wide tiles.
+; Token tails (q8b_n % 4, only in a prompt's last chunk) run 1-wide tiles.
+; FP16 row scales only (.asmbin v2+, the exporter's default): v1 files with
+; fp32 scales keep the AVX2 kernel (matmul_detect_vnni), which keeps the
+; code to 4 tile instances.
 ;
 ; Per-token data (stride Q8B_XQ_STRIDE, same byte offset as xq):
 ;   q8b_nc : int32[8] per block = -128 * sum of 4 consecutive xq bytes
@@ -1300,18 +1312,15 @@ align 16
     sub     rdi, 4
     jmp     %%tile4
 %%tail:
-    cmp     rdi, 2
-    jb      %%t1
-    je      %%t2
-    VN_TILE %1, 3, %2
-    jmp     %%done
-%%t2:
-    VN_TILE %1, 2, %2
-    jmp     %%done
-%%t1:
     test    rdi, rdi
     jz      %%done
     VN_TILE %1, 1, %2
+    add     r11, Q8B_XQ_STRIDE
+    add     rbp, Q8B_XQ_STRIDE
+    add     r10, Q8B_XQ_STRIDE
+    add     rcx, r13
+    dec     rdi
+    jmp     %%tail
 %%done:
 %endmacro
 
@@ -1356,15 +1365,6 @@ matmul_q8_0_vnni_range:
     vmovdqa32 zmm30, [rel vn_idx_hi]
 
     mov     r14, rcx
-    cmp     dword [rel g_fp16_scales], 0
-    jne     .v16
-    shr     r14, 3
-    add     r14, rcx                    ; row_stride (fp32 scales)
-    mov     rax, r8
-    imul    rax, r14
-    add     rax, rdi
-    VN_BODY 0
-.v16:
     shr     r14, 4
     add     r14, rcx                    ; row_stride (fp16 scales)
     mov     rax, r8
@@ -1406,6 +1406,8 @@ matmul_detect_vnni:
     and     eax, 0xE6                   ; SSE | AVX | opmask | ZMM_Hi256 | Hi16_ZMM
     cmp     eax, 0xE6
     jne     .dno
+    cmp     dword [rel g_fp16_scales], 0
+    je      .dno                        ; v1 fp32 scales: AVX2 kernel
     mov     r8d, [rel g_vnni_off]
     xor     r8d, 1                      ; allowed unless g_vnni_off
 .dno:
@@ -1415,7 +1417,8 @@ matmul_detect_vnni:
     ret
 
 %else
-; AVX1 build: no AVX512 code in the binary; the batched path uses ROWDOT only.
+; AVX1 or VNNI=0 build: no AVX512 code in the binary; the batched path uses
+; ROWDOT only.
 global q8b_prep_slot
 global matmul_detect_vnni
 q8b_prep_slot:
@@ -1431,7 +1434,7 @@ matmul_detect_vnni:
 matmul_q8_0_range_any:
     cmp     qword [rel q8b_n], 0
     je      matmul_q8_0_range
-%if AVX1
+%if HAVE_VNNI == 0
     jmp     matmul_q8_0_batch_range
 %else
     cmp     dword [rel g_vnni], 0
@@ -1805,7 +1808,7 @@ q8_f127:      dd 127.0
 q8_inv_127:   dd 0.007874015748031496       ; 1.0f / 127.0f
 q8_one16:     dw 1
 q8_min_i8:    db -127
-%if AVX1 == 0
+%if HAVE_VNNI
 %ifndef QWEN35
 align 64
 vn_idx_lo:    dd 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1
@@ -1858,7 +1861,7 @@ alignb 64
 q8b_xq:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 alignb 64
 q8b_xs:       resb Q8B_MAX_N * Q8B_XS_STRIDE
-%if AVX1 == 0
+%if HAVE_VNNI
 alignb 64
 q8b_nc:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 alignb 64

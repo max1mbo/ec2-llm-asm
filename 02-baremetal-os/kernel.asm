@@ -1591,6 +1591,12 @@ print_boot_banner:
     mov     edi, 1
     lea     rsi, [rel ban_avx_tsc]
     call    write_cstr
+    cmp     dword [rel g_vnni], 0       ; batched prefill on AVX512-VNNI
+    je      .no_vnni
+    mov     edi, 1
+    lea     rsi, [rel ban_vnni]
+    call    write_cstr
+.no_vnni:
     mov     edi, 1
     mov     rsi, [rel g_tsc_mhz]
     call    write_u64
@@ -2577,6 +2583,7 @@ ban_avx_tsc:    db " (SSE2, ", 0
 %else
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
 %endif
+ban_vnni:       db "AVX512-VNNI, ", 0
 ban_mhz_nl:     db " MHz)", 10, 0
 ban_smp:        db "  SMP   : ", 0
 ban_smp_tail:   db " x86-64 cores online (APIC INIT-SIPI-SIPI, lock-free)", 10, 0
