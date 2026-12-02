@@ -311,6 +311,8 @@
 %endif
 
 ; --- Batched prefill ---
+%define TP_JOB_FN           -2          ; tp_K of a tp_run job: fn(i0, i1, tid) (-1: tp_on_all_cores)
+%define TP_CHUNK_BYTES      262144      ; max weight bytes of one pool chunk (L2-resident)
 %define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
 %define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
 ; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
