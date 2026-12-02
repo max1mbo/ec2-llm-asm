@@ -12,7 +12,7 @@ A complete inference engine for **Qwen/Qwen3-0.6B** written in **100% pure x86-6
 
 ## Prerequisites
 
-- Linux x86-64 CPU with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer; no AVX-512 or VNNI required), or AVX + SSE4.1 only with `make inference AVX1=1` (Sandy / Ivy Bridge; see [AVX1 build](#avx1-build-for-sandy-bridge--ivy-bridge-avx11)).
+- Linux x86-64 CPU with **AVX2 + FMA + F16C** (Intel Haswell / AMD Excavator or newer; no AVX-512 or VNNI required: with AVX512-VNNI the batched prefill uses it, chosen at run time; `make VNNI=0 ...` leaves that kernel out of the binaries, which then match the AVX2-only size), or AVX + SSE4.1 only with `make inference AVX1=1` (Sandy / Ivy Bridge; see [AVX1 build](#avx1-build-for-sandy-bridge--ivy-bridge-avx11)).
 - Build tools:
   ```bash
   sudo apt install nasm binutils

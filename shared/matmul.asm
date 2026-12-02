@@ -60,6 +60,15 @@ default rel
 %ifndef FAST_Q8
 %define FAST_Q8 1
 %endif
+; VNNI=0 (make VNNI=0): leave the AVX512-VNNI batched kernel out of the build
+%ifndef VNNI
+%define VNNI 1
+%endif
+%if AVX1 == 0 && VNNI
+%define HAVE_VNNI 1
+%else
+%define HAVE_VNNI 0
+%endif
 
 %include "isa.inc"
 
@@ -1111,7 +1120,7 @@ align 16
     pop     rbx
     ret
 
-%if AVX1 == 0
+%if HAVE_VNNI
 ; ----------------------------------------------------------------------------
 ; AVX512-VNNI batched path (g_vnni != 0, K % 128 == 0)
 ;
@@ -1408,7 +1417,8 @@ matmul_detect_vnni:
     ret
 
 %else
-; AVX1 build: no AVX512 code in the binary; the batched path uses ROWDOT only.
+; AVX1 or VNNI=0 build: no AVX512 code in the binary; the batched path uses
+; ROWDOT only.
 global q8b_prep_slot
 global matmul_detect_vnni
 q8b_prep_slot:
@@ -1424,7 +1434,7 @@ matmul_detect_vnni:
 matmul_q8_0_range_any:
     cmp     qword [rel q8b_n], 0
     je      matmul_q8_0_range
-%if AVX1
+%if HAVE_VNNI == 0
     jmp     matmul_q8_0_batch_range
 %else
     cmp     dword [rel g_vnni], 0
@@ -1798,7 +1808,7 @@ q8_f127:      dd 127.0
 q8_inv_127:   dd 0.007874015748031496       ; 1.0f / 127.0f
 q8_one16:     dw 1
 q8_min_i8:    db -127
-%if AVX1 == 0
+%if HAVE_VNNI
 %ifndef QWEN35
 align 64
 vn_idx_lo:    dd 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1
@@ -1851,7 +1861,7 @@ alignb 64
 q8b_xq:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 alignb 64
 q8b_xs:       resb Q8B_MAX_N * Q8B_XS_STRIDE
-%if AVX1 == 0
+%if HAVE_VNNI
 alignb 64
 q8b_nc:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 alignb 64

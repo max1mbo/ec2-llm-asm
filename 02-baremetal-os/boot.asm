@@ -424,6 +424,10 @@ enable_avx_fpu:
 
     ; AVX-512 state (opmask, ZMM_Hi256, Hi16_ZMM) too when the CPU has it:
     ; EVEX instructions (the AVX512-VNNI batched matmul) #UD without it
+%ifndef VNNI
+%define VNNI 1
+%endif
+%if VNNI && AVX1 == 0
     push    rbx
     mov     eax, 0x0D                   ; XSAVE leaf: supported XCR0 bits
     xor     ecx, ecx
@@ -440,6 +444,12 @@ enable_avx_fpu:
     or      eax, ebx                    ; + AVX-512 state if supported
     xsetbv
     pop     rbx
+%else
+    xor     ecx, ecx                    ; XCR0
+    xgetbv
+    or      eax, 7                      ; x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
+    xsetbv
+%endif
 %endif
 
     fninit
