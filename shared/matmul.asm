@@ -1872,14 +1872,19 @@ q8_xs:        resb (Q8_MAX_K / 32) * 4
 alignb 64
 q8_xsum:      resb (Q8_MAX_K / 32) * 4
 %ifndef QWEN35
-alignb 64
+; xq, nc and sx are read at the same offset by the VNNI kernel: their bases
+; sit 1 KB apart modulo 4 KB, so those streams never share L1 sets
+; whatever Q8B_MAX_N is (a multiple of 4 KB apart cost ~10% at 64 tokens)
+alignb 4096
 q8b_xq:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 alignb 64
 q8b_xs:       resb Q8B_MAX_N * Q8B_XS_STRIDE
 %if HAVE_VNNI
-alignb 64
+alignb 4096
+              resb 1024
 q8b_nc:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
-alignb 64
+alignb 4096
+              resb 2048
 q8b_sx:       resb Q8B_MAX_N * Q8B_XQ_STRIDE
 %endif
 %endif

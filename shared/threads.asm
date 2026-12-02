@@ -62,6 +62,20 @@ extern gqa_attn_range
     dec     rax
     xor     edx, edx
     div     rcx
+    ; matmul jobs (tp_K = K > 0): at most TP_CHUNK_BYTES of weights per chunk,
+    ; so a chunk stays in L2 while the batched kernel walks its token tiles
+    mov     rcx, [rel tp_K]
+    test    rcx, rcx
+    jle     %%nocap
+    push    rax
+    mov     eax, TP_CHUNK_BYTES
+    xor     edx, edx
+    div     rcx                         ; rows of K bytes in TP_CHUNK_BYTES
+    mov     rcx, rax
+    pop     rax
+    cmp     rax, rcx
+    cmova   rax, rcx
+%%nocap:
 %if FAST_Q8 == 0
     add     rax, 3
     and     rax, -4

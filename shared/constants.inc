@@ -301,9 +301,10 @@
 
 ; --- Batched prefill ---
 %define TP_JOB_FN           -1          ; tp_K of a tp_run job: fn(i0, i1, tid)
+%define TP_CHUNK_BYTES      262144      ; max weight bytes of one pool chunk (L2-resident)
 %define ATT_Q               8           ; batched attention: tokens per K / V pass (shifts by 3 in transformer.asm)
 %define ATT_TB              32          ; batched attention: keys per block (16 KB of K)
-%define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
+%define PREFILL_BATCH_MAX   128         ; max tokens per transformer_forward_batch
 %define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
 ; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
 %define Q8B_XQ_STRIDE       (PREFILL_MAX_K + 64)
