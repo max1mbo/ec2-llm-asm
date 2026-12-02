@@ -41,7 +41,7 @@
 
 <sub>`FAST_Q8=1` uses an INT8xINT8 AVX2+F16C kernel (`vpmaddubsw`/`vpmaddwd`, `.asmbin` v2 FP16 block scales via `vcvtph2ps`), contiguous head-major KV-cache, and parallel GQA; Bare-Metal OS gains another ~10% from 2 MiB huge-page identity mapping (bit-exact across all thread counts).</sub>
 
-<sub>Prompt prefill runs in batches of 32 tokens (each weight row streamed once per batch, logits bit-identical to token-by-token prefill): 667-token prompt on a Ryzen 9 7900, 60.8 -> 163.7 tok/s at 2 threads (2.7x) and 52.2 -> 372.0 tok/s at 8 threads (7.1x) vs `--no-batch`; decode, measured above, is unchanged. On CPUs with AVX512-VNNI (e.g. AMD Zen 4 and later, Intel Xeon from Cascade Lake on) the batched matmul uses `vpdpbusd`, again bit-identical: 165.3 -> 221.0 tok/s at 2 threads and 400.5 -> 445.2 at 8 (Qwen3-0.6B), 155.1 -> 223.9 at 8 threads on Qwen3-1.7B, 37.7 -> 47.2 on Qwen3-8B (`--no-vnni` -> default).</sub>
+<sub>Prompt prefill runs in batches of 128 tokens (each weight row streamed once per batch, logits bit-identical to token-by-token prefill): 667-token prompt on a Ryzen 9 7900, 60.8 -> 163.7 tok/s at 2 threads (2.7x) and 52.2 -> 372.0 tok/s at 8 threads (7.1x) vs `--no-batch`; decode, measured above, is unchanged. On CPUs with AVX512-VNNI (e.g. AMD Zen 4 and later, Intel Xeon from Cascade Lake on) the batched matmul uses `vpdpbusd`, again bit-identical: 165.3 -> 221.0 tok/s at 2 threads and 400.5 -> 445.2 at 8 (Qwen3-0.6B), 155.1 -> 223.9 at 8 threads on Qwen3-1.7B, 37.7 -> 47.2 on Qwen3-8B (`--no-vnni` -> default).</sub>
 
 ---
 
