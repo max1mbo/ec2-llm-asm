@@ -122,7 +122,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-vnni check os os-check os-iso os-disk os-run os-run-uefi os-run-bios-disk isa-check train train-check check-all export-check clean
+.PHONY: all inference test-math check os os-check os-iso os-disk os-run os-run-uefi os-run-bios-disk isa-check train train-check check-all export-check clean
 
 all: inference $(TEST) os train
 
@@ -130,12 +130,6 @@ all: inference $(TEST) os train
 inference: $(TARGET)
 
 test-math: $(TEST)
-
-# Kernel test: AVX512-VNNI batched matmul bit-identical to AVX2, + GMAC/s (needs cc)
-test-vnni: $(BUILD)/matmul.o
-	$(CC) -O2 -no-pie -o $(BUILD)/matmul_vnni tests/kernels/matmul_vnni.c $(BUILD)/matmul.o
-	@for a in "64 1024 25" "33 1024 1" "7 2048 30" "4096 1024 25 28" "1024 3072 25 28"; do \
-		$(BUILD)/matmul_vnni $$a || exit 1; done
 
 $(BUILD):
 	mkdir -p $(BUILD)

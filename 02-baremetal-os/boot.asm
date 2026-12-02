@@ -446,22 +446,10 @@ enable_avx_fpu:
     or      eax, (1 << 9) | (1 << 10) | (1 << 18) ; OSFXSR | OSXMMEXCPT | OSXSAVE
     mov     cr4, rax
 
-    push    rbx
-    mov     eax, 0x0D                   ; XSAVE leaf: supported XCR0 bits
-    xor     ecx, ecx
-    cpuid
-    mov     ebx, eax
-    and     ebx, 0xE0                   ; opmask | ZMM_Hi256 | Hi16_ZMM
-    cmp     ebx, 0xE0
-    je      .xcr_avx512
-    xor     ebx, ebx
-.xcr_avx512:
     xor     ecx, ecx                    ; XCR0
     xgetbv
     or      eax, 7                      ; x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
-    or      eax, ebx                    ; + AVX-512 state if supported
     xsetbv
-    pop     rbx
 %endif
 
     fninit
