@@ -61,6 +61,7 @@ global smp_init
 global tp_shutdown
 global tp_matmul_q8_0
 global tp_run
+global tp_n_threads
 %if FAST_Q8
 global tp_gqa_attn
 %endif

@@ -94,6 +94,7 @@ extern saxpy_f32_avx2
 
 extern tp_matmul_q8_0
 extern tp_run
+extern tp_n_threads
 %ifdef QWEN35
 %ifdef BARE_METAL
 extern tp_deltanet
@@ -2393,10 +2394,27 @@ transformer_forward_batch:
     shr     rcx, 1
 .fb_single:
     mov     [rel fb_items], rcx
+    cmp     qword [rel ga_pair], 0
+    je      .att_items
+    call    attn_scrq                   ; blocked pass: score rows per thread
+    test    rax, rax
+    jz      .att_items
+    ; items: (head pair j, group of ATT_Q tokens), head-major
+    mov     rax, [rsp + 136]
+    add     rax, ATT_Q - 1
+    shr     rax, 3                      ; groups = ceil(B / ATT_Q)
+    mov     [rel fb_groups], rax
+    lea     rdi, [rel fb_attn_blk]
+    mov     rsi, [rel fb_items]
+    imul    rsi, rax
+    call    tp_run
+    jmp     .att_done
+.att_items:
     lea     rdi, [rel fb_attn]
-    mov     rsi, rcx
+    mov     rsi, [rel fb_items]
     imul    rsi, [rsp + 136]
     call    tp_run
+.att_done:
     mov     qword [rel ga_pair], 0
 
     ; 2d. Output projection BXB[b] = Wo @ BATT[b]; BX[b] += BXB[b]
@@ -2777,6 +2795,390 @@ fb_qk:
 .done:
     vzeroupper
     add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; uint64 attn_scrq(void): the blocked-attention score rows, tp_n_threads x
+; ATT_Q x 2 x max_seq floats, allocated on first use (the thread count is
+; known only after model_init); 0 if that fails (per-item attention then).
+attn_scrq:
+    lea     rcx, [rel g_ctx]
+    mov     rax, [rcx + CTX_BB_SCRQ]
+    test    rax, rax
+    jnz     .ret
+    cmp     dword [rel scrq_failed], 0
+    jne     .none
+    push    rbx
+    mov     rbx, rcx
+    mov     rdi, [rbx + CTX_MAX_SEQ]
+    shl     rdi, 3                      ; 2 rows x 4 B
+    imul    rdi, rdi, ATT_Q
+    imul    rdi, [rel tp_n_threads]
+%ifdef BARE_METAL
+    call    sys_mmap_anon
+%else
+    call    sys_mmap_anon_populate
+%endif
+    test    rax, rax
+    js      .fail
+    mov     [rbx + CTX_BB_SCRQ], rax
+    pop     rbx
+.ret:
+    ret
+.fail:
+    mov     dword [rel scrq_failed], 1
+    pop     rbx
+.none:
+    xor     eax, eax
+    ret
+
+; fb_attn_blk(i0, i1, tid): items u = j * groups + g -> attn_pair_block for
+; head pair j and tokens g * ATT_Q .. min(B, g * ATT_Q + ATT_Q) - 1
+fb_attn_blk:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    lea     rbx, [rel g_ctx]
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    shl     rax, 3
+    imul    rax, rax, ATT_Q
+    imul    rax, rdx                    ; tid
+    add     rax, [rbx + CTX_BB_SCRQ]
+    mov     r15, rax                    ; this thread's score rows
+.lp:
+    cmp     r12, r13
+    jae     .done
+    mov     rax, r12
+    xor     edx, edx
+    div     qword [rel fb_groups]
+    mov     rdi, rax                    ; j
+    mov     rsi, rdx
+    shl     rsi, 3                      ; b0 = g * ATT_Q
+    mov     rdx, [rel bb_n]
+    sub     rdx, rsi
+    mov     rcx, ATT_Q
+    cmp     rdx, rcx
+    cmova   rdx, rcx                    ; nq
+    mov     rcx, r15
+    call    attn_pair_block
+    inc     r12
+    jmp     .lp
+.done:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void attn_pair_block(uint64 j, uint64 b0, uint64 nq, float *scr)
+; Causal attention of query heads 2j, 2j + 1 (one KV head, ga_pair) for the
+; batch tokens b0 .. b0 + nq - 1 (positions fb_pos0 + b) into BATT. Keys are
+; taken in blocks of ATT_TB: a K / V block is read once from L2 / L3 and used
+; by all nq tokens from L1 (per-token items re-read the whole cache each).
+; Each score is the same dot / reduction / scale as gqa_attn_range.p_c, each
+; row the same softmax_avx2 call, and each output element the same FMA
+; sequence over t = 0 .. pos as .p_vt (its accumulators are kept in BATT
+; between key blocks: exact fp32), so the results are bit-identical.
+; scr: nq x 2 rows of max_seq floats (this thread's).
+; ----------------------------------------------------------------------------
+attn_pair_block:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 120                    ; 6 pushes(48) + 120 + ret(8) = 176
+    ; [rsp + 0] h = 2j      [rsp + 8] b0       [rsp + 16] nq     [rsp + 24] scr
+    ; [rsp + 32] K of the KV head, t = 0      [rsp + 40] V of it
+    ; [rsp + 56] row bytes (max_seq * 4)      [rsp + 64] t0     [rsp + 72] t1
+    ; [rsp + 80] q          [rsp + 88] keys = pos of the last token + 1
+    ; [rsp + 96] att_scale  [rsp + 104] SQKV   [rsp + 112] SATT
+    lea     rbx, [rel g_ctx]
+    lea     rax, [rdi + rdi]
+    mov     [rsp], rax
+    mov     [rsp + 8], rsi
+    mov     [rsp + 16], rdx
+    mov     [rsp + 24], rcx
+    mov     rbp, [rbx + CTX_HEAD_DIM]
+    shl     rbp, 2                      ; head_bytes
+    mov     rax, [rbx + CTX_MAX_SEQ]
+    shl     rax, 2
+    mov     [rsp + 56], rax
+    mov     rax, [rel fb_packed]
+    mov     [rsp + 96], eax             ; att_scale bits
+    shr     rax, 32                     ; gqa_ratio
+    mov     rcx, rax
+    mov     rax, [rsp]
+    xor     edx, edx
+    div     rcx                         ; kv_h = h / gqa_ratio
+    imul    rax, [rsp + 56]
+    imul    rax, [rbx + CTX_HEAD_DIM]   ; kv_h * max_seq * head_dim * 4
+    add     rax, [rel fb_kv]
+    mov     rcx, [rbx + CTX_BUF_K_CACHE]
+    add     rcx, rax
+    mov     [rsp + 32], rcx
+    add     rax, [rbx + CTX_BUF_V_CACHE]
+    mov     [rsp + 40], rax
+    mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    mov     [rsp + 104], rax
+    mov     rax, [rbx + CTX_Q_DIM]
+    shl     rax, 2
+    mov     [rsp + 112], rax
+    mov     rax, [rel fb_pos0]
+    add     rax, [rsp + 8]
+    add     rax, [rsp + 16]
+    mov     [rsp + 88], rax             ; keys 0 .. pos0 + b0 + nq - 1
+
+    ; 1. scores, a key block at a time
+    mov     qword [rsp + 64], 0
+.s_blk:
+    mov     rax, [rsp + 64]
+    cmp     rax, [rsp + 88]
+    jae     .s_done
+    add     rax, ATT_TB
+    cmp     rax, [rsp + 88]
+    jbe     .s_t1
+    mov     rax, [rsp + 88]
+.s_t1:
+    mov     [rsp + 72], rax
+    mov     qword [rsp + 80], 0
+.s_q:
+    mov     rax, [rsp + 80]
+    cmp     rax, [rsp + 16]
+    jae     .s_next
+    mov     r12, [rel fb_pos0]
+    add     r12, [rsp + 8]
+    add     r12, rax
+    inc     r12                         ; keys of this token: pos + 1
+    cmp     r12, [rsp + 72]
+    jbe     .s_end
+    mov     r12, [rsp + 72]
+.s_end:
+    mov     rcx, [rsp + 64]             ; t
+    cmp     rcx, r12
+    jae     .s_qnext
+    mov     r14, [rsp + 8]
+    add     r14, rax
+    imul    r14, [rsp + 104]
+    add     r14, [rbx + CTX_BB_QKV]
+    mov     rdx, [rsp]
+    imul    rdx, rbp
+    add     r14, rdx                    ; q of head h
+    lea     r10, [r14 + rbp]            ; q of head h + 1
+    mov     r11, rax
+    shl     r11, 1
+    imul    r11, [rsp + 56]
+    add     r11, [rsp + 24]             ; scores of h
+    mov     r13, r11
+    add     r13, [rsp + 56]             ; scores of h + 1
+    mov     r15, rcx
+    imul    r15, rbp
+    add     r15, [rsp + 32]             ; K row t
+.s_t:
+    vxorps  ymm0, ymm0, ymm0
+    vxorps  ymm1, ymm1, ymm1
+    vxorps  ymm2, ymm2, ymm2
+    vxorps  ymm3, ymm3, ymm3
+    vxorps  ymm4, ymm4, ymm4
+    vxorps  ymm5, ymm5, ymm5
+    vxorps  ymm6, ymm6, ymm6
+    vxorps  ymm7, ymm7, ymm7
+    xor     eax, eax
+.s_c:
+    vmovups ymm12, [r15 + rax]
+    vmovups ymm13, [r15 + rax + 32]
+    vmovups ymm14, [r15 + rax + 64]
+    vmovups ymm15, [r15 + rax + 96]
+    VFMADD231PS ymm0, ymm12, [r14 + rax], ymm8
+    VFMADD231PS ymm1, ymm13, [r14 + rax + 32], ymm8
+    VFMADD231PS ymm2, ymm14, [r14 + rax + 64], ymm8
+    VFMADD231PS ymm3, ymm15, [r14 + rax + 96], ymm8
+    VFMADD231PS ymm4, ymm12, [r10 + rax], ymm8
+    VFMADD231PS ymm5, ymm13, [r10 + rax + 32], ymm8
+    VFMADD231PS ymm6, ymm14, [r10 + rax + 64], ymm8
+    VFMADD231PS ymm7, ymm15, [r10 + rax + 96], ymm8
+    add     rax, 128
+    cmp     rax, rbp
+    jb      .s_c
+    vaddps  ymm0, ymm0, ymm1
+    vaddps  ymm2, ymm2, ymm3
+    vaddps  ymm0, ymm0, ymm2
+    vextractf128 xmm1, ymm0, 1
+    vaddps  xmm0, xmm0, xmm1
+    vhaddps xmm0, xmm0, xmm0
+    vhaddps xmm0, xmm0, xmm0
+    vmulss  xmm0, xmm0, [rsp + 96]
+    vmovss  [r11 + rcx*4], xmm0
+    vaddps  ymm4, ymm4, ymm5
+    vaddps  ymm6, ymm6, ymm7
+    vaddps  ymm4, ymm4, ymm6
+    vextractf128 xmm5, ymm4, 1
+    vaddps  xmm4, xmm4, xmm5
+    vhaddps xmm4, xmm4, xmm4
+    vhaddps xmm4, xmm4, xmm4
+    vmulss  xmm4, xmm4, [rsp + 96]
+    vmovss  [r13 + rcx*4], xmm4
+    add     r15, rbp
+    inc     rcx
+    cmp     rcx, r12
+    jb      .s_t
+.s_qnext:
+    inc     qword [rsp + 80]
+    jmp     .s_q
+.s_next:
+    mov     rax, [rsp + 72]
+    mov     [rsp + 64], rax
+    jmp     .s_blk
+.s_done:
+
+    ; 2. softmax of each row (n = pos + 1); zero the outputs
+    xor     r12d, r12d
+.sm:
+    cmp     r12, [rsp + 16]
+    jae     .sm_done
+    mov     r13, r12
+    shl     r13, 1
+    imul    r13, [rsp + 56]
+    add     r13, [rsp + 24]
+    mov     rdi, r13
+    mov     rsi, [rel fb_pos0]
+    add     rsi, [rsp + 8]
+    add     rsi, r12
+    inc     rsi
+    call    softmax_avx2
+    mov     rdi, r13
+    add     rdi, [rsp + 56]
+    mov     rsi, [rel fb_pos0]
+    add     rsi, [rsp + 8]
+    add     rsi, r12
+    inc     rsi
+    call    softmax_avx2
+    mov     rax, [rsp + 8]
+    add     rax, r12
+    imul    rax, [rsp + 112]
+    add     rax, [rbx + CTX_BB_ATT]
+    mov     rdx, [rsp]
+    imul    rdx, rbp
+    add     rax, rdx                    ; out of h, then h + 1
+    vxorps  ymm0, ymm0, ymm0
+    xor     ecx, ecx
+.z:
+    vmovups [rax + rcx], ymm0
+    add     rcx, 32
+    lea     rdx, [rbp + rbp]
+    cmp     rcx, rdx
+    jb      .z
+    inc     r12
+    jmp     .sm
+.sm_done:
+
+    ; 3. outputs += p[t] * V[t], a key block at a time
+    mov     qword [rsp + 64], 0
+.v_blk:
+    mov     rax, [rsp + 64]
+    cmp     rax, [rsp + 88]
+    jae     .v_done
+    add     rax, ATT_TB
+    cmp     rax, [rsp + 88]
+    jbe     .v_t1
+    mov     rax, [rsp + 88]
+.v_t1:
+    mov     [rsp + 72], rax
+    mov     qword [rsp + 80], 0
+.v_q:
+    mov     rax, [rsp + 80]
+    cmp     rax, [rsp + 16]
+    jae     .v_next
+    mov     r12, [rel fb_pos0]
+    add     r12, [rsp + 8]
+    add     r12, rax
+    inc     r12
+    cmp     r12, [rsp + 72]
+    jbe     .v_end
+    mov     r12, [rsp + 72]
+.v_end:
+    cmp     r12, [rsp + 64]
+    jbe     .v_qnext
+    mov     r14, [rsp + 8]
+    add     r14, rax
+    imul    r14, [rsp + 112]
+    add     r14, [rbx + CTX_BB_ATT]
+    mov     rdx, [rsp]
+    imul    rdx, rbp
+    add     r14, rdx                    ; out of h; h + 1 at r14 + rbp
+    mov     r11, rax
+    shl     r11, 1
+    imul    r11, [rsp + 56]
+    add     r11, [rsp + 24]             ; p of h
+    mov     r10, r11
+    add     r10, [rsp + 56]             ; p of h + 1
+    mov     r13, [rsp + 64]
+    imul    r13, rbp
+    add     r13, [rsp + 40]             ; V row t0
+    xor     r8d, r8d                    ; column byte offset
+.v_c:
+    lea     rdx, [r14 + rbp]
+    vmovups ymm0, [r14 + r8]
+    vmovups ymm1, [r14 + r8 + 32]
+    vmovups ymm2, [r14 + r8 + 64]
+    vmovups ymm3, [r14 + r8 + 96]
+    vmovups ymm4, [rdx + r8]
+    vmovups ymm5, [rdx + r8 + 32]
+    vmovups ymm6, [rdx + r8 + 64]
+    vmovups ymm7, [rdx + r8 + 96]
+    lea     r9, [r13 + r8]
+    mov     rcx, [rsp + 64]
+.v_t:
+    vbroadcastss ymm8, [r11 + rcx*4]
+    vbroadcastss ymm9, [r10 + rcx*4]
+    VFMADD231PS ymm0, ymm8, [r9], ymm10
+    VFMADD231PS ymm1, ymm8, [r9 + 32], ymm10
+    VFMADD231PS ymm2, ymm8, [r9 + 64], ymm10
+    VFMADD231PS ymm3, ymm8, [r9 + 96], ymm10
+    VFMADD231PS ymm4, ymm9, [r9], ymm10
+    VFMADD231PS ymm5, ymm9, [r9 + 32], ymm10
+    VFMADD231PS ymm6, ymm9, [r9 + 64], ymm10
+    VFMADD231PS ymm7, ymm9, [r9 + 96], ymm10
+    add     r9, rbp
+    inc     rcx
+    cmp     rcx, r12
+    jb      .v_t
+    vmovups [r14 + r8], ymm0
+    vmovups [r14 + r8 + 32], ymm1
+    vmovups [r14 + r8 + 64], ymm2
+    vmovups [r14 + r8 + 96], ymm3
+    vmovups [rdx + r8], ymm4
+    vmovups [rdx + r8 + 32], ymm5
+    vmovups [rdx + r8 + 64], ymm6
+    vmovups [rdx + r8 + 96], ymm7
+    add     r8, 128
+    cmp     r8, rbp
+    jb      .v_c
+.v_qnext:
+    inc     qword [rsp + 80]
+    jmp     .v_q
+.v_next:
+    mov     rax, [rsp + 72]
+    mov     [rsp + 64], rax
+    jmp     .v_blk
+.v_done:
+    vzeroupper
+    add     rsp, 120
     pop     r15
     pop     r14
     pop     r13
@@ -3492,6 +3894,8 @@ fb_items:   resq 1
 fb_src:     resq 1
 fb_sstride: resq 1
 fb_K:       resq 1
+fb_groups:  resq 1
+scrq_failed: resd 1
 %endif
 %if SSE2 == 0
 ga_pair: resq 1                        ; gqa_attn_range items are pairs of heads
