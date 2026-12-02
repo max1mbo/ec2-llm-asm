@@ -17,9 +17,10 @@ default rel
 %include "os_constants.inc"
 
 %define PCI_MAX_BUS     256
-%define PD_POOL_PAGES   8               ; page directories for MMIO above 4 GiB
+%define PD_POOL_PAGES   8               ; PDs / PDPTs for MMIO above 4 GiB
 
 extern pdpt_table
+extern pml4_table
 extern pd_tables
 extern console_write_cstr
 extern write_hex64_raw
@@ -623,6 +624,10 @@ pci_dump:
 
 ; void mmio_map(uint64 phys rdi, uint64 size rsi, uint32 attr edx)
 ; attr 0 = UC (PCD|PWT), 1 = WC (PAT bit -> PAT entry 4, see pat_set_wc).
+; Below 16 GiB the boot identity map already has page directories; above, the
+; page directory - and above 512 GiB also the PDPT under its own PML4 entry -
+; comes from pd_pool (QEMU with -cpu host and a few GiB of RAM puts 64-bit BARs
+; at 0x3800_0000_0000). Canonical lower half only (< 128 TiB).
 mmio_map:
     push    rbx
     push    r12
@@ -638,26 +643,44 @@ mmio_map:
     cmp     rbx, r12
     jae     .flush
     mov     rax, rbx
+    shr     rax, 39                     ; PML4 index (512 GiB)
+    cmp     rax, 256
+    jae     .flush                      ; not in the canonical lower half
+    lea     rcx, [rel pdpt_table]
+    test    rax, rax
+    jz      .first_512g
+    ; above 512 GiB: ensure a PDPT for this PML4 slot
+    lea     r9, [rel pml4_table]
+    lea     r9, [r9 + rax * 8]
+    mov     rdx, [r9]
+    test    edx, 1
+    jnz     .have_pdpt
+    call    pool_page
+    jc      .next                       ; pool exhausted: leave unmapped
+    lea     r8, [rdx + 3]
+    mov     [r9], r8
+.have_pdpt:
+    and     rdx, -4096
+    mov     rcx, rdx
+    mov     rax, rbx
+    shr     rax, 30
+    and     eax, 511                    ; PDPT index (1 GiB)
+    jmp     .need_pd
+.first_512g:
+    mov     rax, rbx
     shr     rax, 30                     ; PDPT index (1 GiB)
-    cmp     rax, 512
-    jae     .flush                      ; > 512 GiB: unsupported
     cmp     rax, 4
     jb      .low
-    ; High MMIO: ensure a page directory for this 1 GiB slot
-    lea     rcx, [rel pdpt_table]
-    mov     rdx, [rcx + rax * 8]
-    test    rdx, 1
+.need_pd:
+    ; High MMIO: ensure a page directory for this 1 GiB slot (PDPT rcx)
+    lea     r9, [rcx + rax * 8]
+    mov     rdx, [r9]
+    test    edx, 1
     jnz     .have_pd
-    mov     edx, [rel pd_pool_used]
-    cmp     edx, PD_POOL_PAGES
-    jae     .next                       ; pool exhausted: leave unmapped
-    inc     dword [rel pd_pool_used]
-    shl     rdx, 12
-    lea     r8, [rel pd_pool]
-    add     rdx, r8                     ; zeroed (.bss) page directory
-    mov     r8, rdx
-    or      r8, 3
-    mov     [rcx + rax * 8], r8
+    call    pool_page
+    jc      .next
+    lea     r8, [rdx + 3]
+    mov     [r9], r8
 .have_pd:
     and     rdx, -4096
     mov     rax, rbx
@@ -683,6 +706,22 @@ mmio_map:
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; pool_page -> rdx = a zeroed (.bss) page-table page from pd_pool, CF = 1 if
+; the pool is exhausted. Clobbers rdx, r8.
+pool_page:
+    mov     edx, [rel pd_pool_used]
+    cmp     edx, PD_POOL_PAGES
+    jae     .none
+    inc     dword [rel pd_pool_used]
+    shl     rdx, 12
+    lea     r8, [rel pd_pool]
+    add     rdx, r8
+    clc
+    ret
+.none:
+    stc
     ret
 
 ; void pat_set_wc(void): IA32_PAT entry 4 := WC (0x01); entries 0..3 unchanged.
