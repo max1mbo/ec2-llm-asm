@@ -634,6 +634,10 @@ global g_vnni
 global g_vnni_off
 g_vnni:        resd 1                   ; always 0: no VNNI path here
 g_vnni_off:    resd 1
+global g_amx
+global g_amx_off
+g_amx:         resd 1                   ; always 0: no AMX path here
+g_amx_off:     resd 1
 alignb 64
 q8_xw:        resb Q8_MAX_K * 2
 alignb 64

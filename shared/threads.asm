@@ -47,6 +47,7 @@ extern sys_close
 extern parse_u64
 extern matmul_q8_0_range_any
 extern q8b_n
+extern g_amx
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
@@ -75,6 +76,14 @@ extern gqa_attn_range
     pop     rax
     cmp     rax, rcx
     cmova   rax, rcx
+    ; AMX batched kernel: 32-row groups (rows past the last one take the
+    ; slower VNNI kernel)
+    cmp     dword [rel g_amx], 0
+    je      %%nocap
+    cmp     qword [rel q8b_n], AMX_MIN_N
+    jb      %%nocap
+    add     rax, 31
+    and     rax, -32
 %%nocap:
 %if FAST_Q8 == 0
     add     rax, 3

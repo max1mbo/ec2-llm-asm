@@ -305,6 +305,7 @@
 %define ATT_Q               8           ; batched attention: tokens per K / V pass (shifts by 3 in transformer.asm)
 %define ATT_TB              32          ; batched attention: keys per block (16 KB of K)
 %define PREFILL_BATCH_MAX   128         ; max tokens per transformer_forward_batch
+%define AMX_MIN_N           16          ; fewer batch tokens: VNNI kernel (AMX tiles are 32 tokens)
 %define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
 ; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
 %define Q8B_XQ_STRIDE       (PREFILL_MAX_K + 64)

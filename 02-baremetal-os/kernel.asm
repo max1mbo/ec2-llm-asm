@@ -62,6 +62,8 @@ extern cs_shift
 extern transformer_prefill
 extern g_prefill_batch
 extern g_vnni_off
+extern g_amx_off
+extern g_amx
 extern g_vnni
 extern matmul_detect_vnni
 extern net_init
@@ -595,7 +597,7 @@ kernel_main:
     jmp     .repl_loop
 
 .chk_knobs:
-    ; A/B knobs: /vnni 0|1, /batch 0|32 (same host, no reboot)
+    ; A/B knobs: /vnni 0|1, /amx 0|1, /batch 0|32 (same host, no reboot)
     xor     ebx, ebx
 .knob_lp:
     lea     rax, [rel knob_tab]
@@ -609,11 +611,20 @@ kernel_main:
     inc     ebx
     jmp     .knob_lp
 .knob_hit:
+    cmp     ebx, 4
+    jae     .knob_amx
     cmp     ebx, 2
     jae     .knob_batch
     mov     eax, ebx
     xor     eax, 1
     mov     [rel g_vnni_off], eax        ; entries 0, 1 = /vnni 0, /vnni 1
+    call    matmul_detect_vnni
+    jmp     .knob_show
+.knob_amx:
+    mov     eax, ebx
+    and     eax, 1
+    xor     eax, 1
+    mov     [rel g_amx_off], eax         ; entries 4, 5 = /amx 0, /amx 1
     call    matmul_detect_vnni
     jmp     .knob_show
 .knob_batch:
@@ -638,6 +649,12 @@ kernel_main:
     mov     eax, PREFILL_BATCH_MAX
     test    esi, esi
     cmovz   esi, eax                    ; 0 = default
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_knob_amx]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_amx]
     call    write_u64
     mov     edi, 1
     lea     rsi, [rel msg_knob_end]
@@ -1597,6 +1614,12 @@ print_boot_banner:
     lea     rsi, [rel ban_vnni]
     call    write_cstr
 .no_vnni:
+    cmp     dword [rel g_amx], 0        ; batched prefill on AMX-INT8
+    je      .no_amx
+    mov     edi, 1
+    lea     rsi, [rel ban_amx]
+    call    write_cstr
+.no_amx:
     mov     edi, 1
     mov     rsi, [rel g_tsc_mhz]
     call    write_u64
@@ -2245,13 +2268,27 @@ parse_cmdline:
     lea     rsi, [rel key_vnni]
     call    str_eq
     test    eax, eax
-    jz      .chk_net
+    jz      .chk_amx
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     test    eax, eax
     setz    al
     movzx   eax, al
     mov     [rel g_vnni_off], eax        ; vnni=0: AVX2 batched kernel
+    jmp     .tok_lp
+
+.chk_amx:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_amx]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_net
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    test    eax, eax
+    setz    al
+    movzx   eax, al
+    mov     [rel g_amx_off], eax         ; amx=0: VNNI batched kernel
     jmp     .tok_lp
 
 .chk_net:
@@ -2511,6 +2548,12 @@ print_hw_diag:
     mov     esi, eax
     call    write_u64
     mov     edi, 1
+    lea     rsi, [rel hw_lbl_amx]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_amx]
+    call    write_u64
+    mov     edi, 1
     lea     rsi, [rel msg_nl]
     call    write_cstr
     pop     rbx
@@ -2553,6 +2596,7 @@ hw_lbl_tsc:     db " tsc=", 0
 hw_lbl_mhz:     db "MHz hv=", 0
 hw_lbl_cpus:    db " cpus=", 0
 hw_lbl_vnni:    db " vnni=", 0
+hw_lbl_amx:     db " amx=", 0
 hw_sp:          db " ", 0
 hw_dash:        db "-", 0
 hw_xapic:       db "xapic", 0
@@ -2584,6 +2628,7 @@ ban_avx_tsc:    db " (SSE2, ", 0
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
 %endif
 ban_vnni:       db "AVX512-VNNI, ", 0
+ban_amx:        db "AMX-INT8, ", 0
 ban_mhz_nl:     db " MHz)", 10, 0
 ban_smp:        db "  SMP   : ", 0
 ban_smp_tail:   db " x86-64 cores online (APIC INIT-SIPI-SIPI, lock-free)", 10, 0
@@ -2610,7 +2655,7 @@ ban_qwen35:     db "Qwen3.5-2B", 0
 %endif
 
 msg_prompt_lbl: db "Prompt: ", 0
-msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /think, /nothink, /bench, /vnni 0|1, /batch 0|32, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /think, /nothink, /bench, /vnni 0|1, /amx 0|1, /batch 0|32, /halt, /reboot, /help)", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
 msg_repl_prompt: db 10, "asm-llm> ", 0
 msg_chat_cleared: db "[chat] history cleared (ctx=0/", 0
@@ -2660,11 +2705,14 @@ cmd_vnni0:      db "/vnni 0", 0
 cmd_vnni1:      db "/vnni 1", 0
 cmd_batch0:     db "/batch 0", 0
 cmd_batch32:    db "/batch 32", 0
+cmd_amx0:       db "/amx 0", 0
+cmd_amx1:       db "/amx 1", 0
 msg_knob_vnni:  db "[vnni=", 0
 msg_knob_batch: db " batch=", 0
+msg_knob_amx:   db " amx=", 0
 msg_knob_end:   db "]", 10, 0
 align 8
-knob_tab:       dq cmd_vnni0, cmd_vnni1, cmd_batch0, cmd_batch32, 0
+knob_tab:       dq cmd_vnni0, cmd_vnni1, cmd_batch0, cmd_batch32, cmd_amx0, cmd_amx1, 0
 cmd_new:        db "/new", 0
 cmd_reset:      db "/reset", 0
 cmd_think:      db "/think", 0
@@ -2693,6 +2741,7 @@ key_shutdown:     db "shutdown", 0
 key_x2apic:       db "x2apic", 0
 key_batch:        db "batch", 0
 key_vnni:         db "vnni", 0
+key_amx:          db "amx", 0
 key_net:          db "net", 0
 key_ip:           db "ip", 0
 key_userdata:     db "userdata", 0

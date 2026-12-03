@@ -122,8 +122,37 @@ All three asm kernels give bit-identical logits (`make test-vnni`,
 (`w xor 0x80`) and starts each int32 lane at `-128 * sum4(x)`, so the integer
 sums equal `vpmaddubsw + vpmaddwd`; scale products, `cvt`, FMA and the
 reduction tree are the same ops in the same order. The remaining gap to
-llama.cpp is mostly the per-block `cvt + mul + fma` (Q8_0 scales per 32
-weights) and no AMX.
+llama.cpp was mostly the per-block `cvt + mul + fma` (Q8_0 scales per 32
+weights) and no AMX; the AMX kernel below closes it.
+
+### AMX-INT8 prefill
+
+On CPUs with AMX-INT8 (Sapphire Rapids and later: every `m7i` / `m7i-flex`)
+batches of 16+ tokens run `matmul_q8_0_amx_range`: one `tdpbssd` per Q8_0
+block and 16 x 16 tile (weights loaded straight from the model, activations
+in VNNI order), the per-block scales applied by an AVX-512 epilogue that
+overlaps the next block's tile ops. Block dots are exact int32, so the result
+differs from the VNNI / AVX2 kernels only in fp32 summation order: logits are
+not bit-identical to them (greedy tokens and top-1 matched on all test
+prompts; `make test-amx` checks the kernel against a double reference).
+`--no-amx` (Linux), `amx=0` (kernel option) and `/amx 0|1` (REPL) fall back
+to VNNI. The bare-metal kernel enables the tile state in XCR0; Linux asks for
+it with `arch_prctl(ARCH_REQ_XCOMP_PERM)`.
+
+`m7i-flex.large` (1 core, 2 vCPU, Xeon Platinum 8488C), Qwen3-0.6B Q8_0,
+prompts of exactly 128 / 512 / 2048 tokens, prefill tok/s, median of 3:
+
+| Engine (2 threads) | 128 | 512 | 2048 |
+|---|---:|---:|---:|
+| asm-llm on Linux, VNNI (`--no-amx`) | 159 | 144 | 98 |
+| **asm-llm on Linux, AMX** | **511** | **385** | **174** |
+| llama.cpp `llama-bench` (AMX), same instance type | 217 | 194 | 127 |
+| asm-llm OS (unikernel), AMX, server-side via the HTTP API (154 / 538 / 2078 tokens) | 405 | 307 | 150 |
+
+Qwen3-1.7B on Linux, 2 threads: 177 / 159 / 104 tok/s (VNNI 48 / 47 / 42,
+llama.cpp 83 / 82 / 65). The kernel alone: ~238 vs ~71 GMAC/s for VNNI on
+one core (`make test-amx`). At 2048 tokens attention (AVX2, fp32) is now the
+larger part of prefill. Decode is unchanged (memory-bound).
 A was measured on one instance via the Serial Console (`/clear` between runs),
 B and C together on another one ([log](bench-linux-m7i-flex.large.txt)).
 

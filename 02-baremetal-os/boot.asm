@@ -604,16 +604,24 @@ enable_avx_fpu:
     mov     eax, 0x0D                   ; XSAVE leaf: supported XCR0 bits
     xor     ecx, ecx
     cpuid
-    mov     ebx, eax
-    and     ebx, 0xE0                   ; opmask | ZMM_Hi256 | Hi16_ZMM
-    cmp     ebx, 0xE0
-    je      .xcr_avx512
     xor     ebx, ebx
-.xcr_avx512:
+    mov     edx, eax
+    and     edx, 0xE0                   ; opmask | ZMM_Hi256 | Hi16_ZMM
+    cmp     edx, 0xE0
+    jne     .xcr_no512
+    mov     ebx, edx
+    ; AMX tile state too (XTILECFG | XTILEDATA): the AMX-INT8 batched
+    ; matmul #UDs without it; no XSAVE of it anywhere (no task switches)
+    mov     edx, eax
+    and     edx, 0x60000
+    cmp     edx, 0x60000
+    jne     .xcr_no512
+    or      ebx, edx
+.xcr_no512:
     xor     ecx, ecx                    ; XCR0
     xgetbv
     or      eax, 7                      ; x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
-    or      eax, ebx                    ; + AVX-512 state if supported
+    or      eax, ebx                    ; + AVX-512 (+ AMX) state if supported
     xsetbv
     pop     rbx
 %else

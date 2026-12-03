@@ -44,6 +44,8 @@ AVX1    ?= 0
 # VNNI=0: no AVX512-VNNI batched-prefill kernel in the binaries (it is chosen
 # at run time otherwise, so the default build also runs on CPUs without it)
 VNNI    ?= 1
+# AMX=0: no AMX-INT8 batched-prefill kernel (run-time choice otherwise; needs VNNI)
+AMX     ?= 1
 # SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
 # SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
 # FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
@@ -71,11 +73,11 @@ RAM     ?= 2G
 CMDLINE ?=
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_vnni_$(VNNI)
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_vnni_$(VNNI)_amx_$(AMX)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DVNNI=$(VNNI) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DVNNI=$(VNNI) -DAMX=$(AMX) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
@@ -115,7 +117,7 @@ OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
 OS_DISK    := $(BUILD)/asm-llm-os$(OS_SUFFIX).img
 OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DVNNI=$(VNNI) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DVNNI=$(VNNI) -DAMX=$(AMX) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(MODEL_ARCH),qwen35)
 OS_AFLAGS  += -DQWEN35=1
 endif
@@ -157,7 +159,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-vnni test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean os-disk os-run-uefi os-run-bios-disk
+.PHONY: all inference test-math test-vnni test-amx test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean os-disk os-run-uefi os-run-bios-disk
 
 all: inference $(TEST) os train
 
@@ -172,6 +174,14 @@ test-vnni: $(BUILD)/matmul.o
 	$(CC) -O2 -no-pie -o $(BUILD)/matmul_vnni tests/kernels/matmul_vnni.c $(BUILD)/matmul.o
 	@for a in "64 1024 25" "33 1024 1" "7 2048 30" "4096 1024 25 28" "1024 3072 25 28" "256 12288 32"; do \
 		$(BUILD)/matmul_vnni $$a || exit 1; done
+
+# Kernel test: AMX-INT8 batched matmul vs exact (double), + GMAC/s; skips
+# without AMX (needs cc)
+test-amx: $(BUILD)/matmul.o
+	@test "$(VNNI)" != 0 -a "$(AMX)" != 0 -a "$(AVX1)" != 1 || { echo "test-amx needs the AMX kernel (not VNNI=0 / AMX=0 / AVX1=1)" >&2; exit 2; }
+	$(CC) -O2 -no-pie -o $(BUILD)/matmul_amx tests/kernels/matmul_amx.c $(BUILD)/matmul.o -lm
+	@for a in "64 1024 37" "70 2048 1" "64 1152 17" "32 1024 33" "1024 1024 128 28" "1024 3072 128 28" "256 12288 128"; do \
+		$(BUILD)/matmul_amx $$a || exit 1; done
 
 $(BUILD):
 	mkdir -p $(BUILD)
