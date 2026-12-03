@@ -16,6 +16,10 @@
 #   NET=1 DHCP=1 ec2/ec2.sh launch   ... an image without ip= (DHCP): any address
 #   USERDATA="ctx=8192 threads=2" ec2/ec2.sh launch   ... options for a kernel
 #                          booted with userdata=1 (read from IMDSv2 at boot)
+#   ec2/ec2.sh start       start the stopped instance, refresh its public IP
+#   ec2/ec2.sh update      replace the instance's root volume with AMI_ID (a newly
+#                          registered kernel image): same instance, network, user-data
+#                          and model volume (already hydrated: no cold EBS reads)
 #   ec2/ec2.sh console     COM1 output via get-console-output (passive)
 #   ec2/ec2.sh serial      interactive EC2 Serial Console (SSH to COM1; ~. to quit)
 #   ec2/ec2.sh status      instance state + status checks
@@ -223,6 +227,49 @@ cmd_launch() {
     log "COM1 output usually appears in get-console-output within ~1-2 min: ec2/ec2.sh console"
 }
 
+refresh_public_ip() {
+    local pub
+    pub=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+        --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)
+    [[ "$pub" == None ]] && return 0
+    save_state PUBLIC_IP "$pub"
+    log "public ip: $pub"
+}
+
+cmd_start() {
+    load_state
+    [[ -n "${INSTANCE_ID:-}" ]] || die "no INSTANCE_ID"
+    log "starting $INSTANCE_ID ..."
+    aws ec2 start-instances --instance-ids "$INSTANCE_ID" >/dev/null
+    aws ec2 wait instance-running --instance-ids "$INSTANCE_ID"
+    refresh_public_ip
+}
+
+cmd_update() {
+    load_state
+    [[ -n "${INSTANCE_ID:-}" && -n "${AMI_ID:-}" ]] || die "need INSTANCE_ID and AMI_ID (register first)"
+    local state task ts
+    state=$(aws ec2 describe-instances --instance-ids "$INSTANCE_ID" \
+        --query 'Reservations[0].Instances[0].State.Name' --output text)
+    [[ "$state" == running ]] || die "$INSTANCE_ID is $state: a root volume is replaced on a running instance (ec2/ec2.sh start)"
+    log "replacing the root volume of $INSTANCE_ID with $AMI_ID (the instance restarts) ..."
+    task=$(aws ec2 create-replace-root-volume-task --instance-id "$INSTANCE_ID" --image-id "$AMI_ID" \
+        --delete-replaced-root-volume \
+        --tag-specifications "ResourceType=replace-root-volume-task,Tags=[{Key=$TAG_KEY,Value=$TAG_VAL}]" \
+        --query 'ReplaceRootVolumeTask.ReplaceRootVolumeTaskId' --output text)
+    while :; do
+        ts=$(aws ec2 describe-replace-root-volume-tasks --replace-root-volume-task-ids "$task" \
+            --query 'ReplaceRootVolumeTasks[0].TaskState' --output text)
+        case "$ts" in
+            succeeded) break ;;
+            failed|failed-detached) die "replace root volume task $task: $ts" ;;
+        esac
+        sleep 2
+    done
+    log "root volume replaced ($task)"
+    refresh_public_ip
+}
+
 cmd_console() {
     load_state
     [[ -n "${INSTANCE_ID:-}" ]] || die "no INSTANCE_ID"
@@ -294,6 +341,8 @@ case "${1:-}" in
     model-delete) cmd_model_delete ;;
     launch)    cmd_launch ;;
     net-plan)  cmd_net_plan ;;
+    start)     cmd_start ;;
+    update)    cmd_update ;;
     console)   cmd_console ;;
     serial)    cmd_serial ;;
     status)    cmd_status ;;
