@@ -60,6 +60,7 @@ extern ena_tx
 extern ena_rx_poll
 extern ena_rx_release
 extern ena_mac
+extern ena_irq_arm
 extern pci_dump
 extern timer_ns
 extern console_write_cstr
@@ -83,6 +84,7 @@ global g_net_up
 global tcp_connect
 global tcp_state
 global net_listen
+global net_irq_arm
 
 ; ----------------------------------------------------------------------------
 ; int net_init(void) -> 0 ok, -1 no usable NIC
@@ -116,6 +118,8 @@ net_init:
     mov     [rel nic_rx], rax
     lea     rax, [rel ena_rx_release]
     mov     [rel nic_rel], rax
+    lea     rax, [rel ena_irq_arm]
+    mov     [rel nic_arm], rax
     lea     rsi, [rel ena_mac]
     lea     rbx, [rel str_ena]
 .have_nic:
@@ -235,6 +239,20 @@ net_poll:
     call    tcp_timer
     pop     rbx
     mov     dword [rel in_poll], 0
+.ret:
+    ret
+
+; int net_irq_arm(void) - before the BSP halts (cpu_idle): -1 = frames are
+; waiting, 1 = the NIC will interrupt on the next frame, 0 = no NIC interrupt
+; (virtio-net, or no network): wake up on the timer and poll.
+net_irq_arm:
+    xor     eax, eax
+    cmp     dword [rel g_net_up], 0
+    je      .ret
+    mov     rcx, [rel nic_arm]
+    test    rcx, rcx
+    jz      .ret
+    jmp     rcx
 .ret:
     ret
 
@@ -1565,6 +1583,7 @@ alignb 8
 nic_tx:         resq 1
 nic_rx:         resq 1
 nic_rel:        resq 1
+nic_arm:        resq 1                  ; int (*)(void), 0 = no NIC interrupt
 rto_deadline:   resq 1
 rto_ns:         resq 1
 g_net_mode:     resd 1                  ; 0 off, 1 echo, 2 chat, 3 http

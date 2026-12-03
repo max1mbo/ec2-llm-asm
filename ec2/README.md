@@ -153,6 +153,25 @@ Qwen3-1.7B on Linux, 2 threads: 177 / 159 / 104 tok/s (VNNI 48 / 47 / 42,
 llama.cpp 83 / 82 / 65). The kernel alone: ~238 vs ~71 GMAC/s for VNNI on
 one core (`make test-amx`). At 2048 tokens attention (AVX2, fp32) is now the
 larger part of prefill. Decode is unchanged (memory-bound).
+
+Same token counts on both sides (the OS prefills its chat template too:
+150 / 534 / 2074 new tokens), 2 threads, prefill in ms: Linux 333 / 1453 /
+12505, the unikernel 371 / ~1700 / ~13400 (1 thread: Linux 478 / 1941 /
+14860, unikernel 550 / 2250 / 16800). The unikernel is 7-17% slower here,
+not faster; why is open (the host of an `m7i-flex` instance may cap its
+CPU: CloudWatch shows flat 80.0% / 50.0% / 90.0% ceilings).
+
+### Idle cores halt
+
+The kernel used to spin on every vCPU forever (CloudWatch: 100% CPU on an
+idle instance). Now an AP worker spins 2 ms for the next job, then halts
+until a wake IPI; the BSP halts between requests until ENA's RX interrupt
+(MSI-X; its table is in BAR 1, which the firmware leaves unassigned) or a
+10 ms LAPIC timer (1 ms without a NIC interrupt, e.g. virtio-net). Idle
+instance: 0.1-1.3% CPU. `idle=0` restores the spinning. EC2 `stop` presses
+the ACPI power button: the kernel polls PWRBTN_STS and enters S5 (`\_S5`
+is in an SSDT there), so a stop takes ~15 s instead of a forced stop after
+~6 min.
 A was measured on one instance via the Serial Console (`/clear` between runs),
 B and C together on another one ([log](bench-linux-m7i-flex.large.txt)).
 

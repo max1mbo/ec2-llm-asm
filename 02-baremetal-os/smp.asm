@@ -24,6 +24,11 @@ extern idt64_ptr
 extern enable_avx_fpu
 extern delay_us
 extern timer_ns
+extern g_tsc_hz
+extern net_irq_arm
+extern console_write_cstr
+extern write_hex64_raw
+extern qemu_shutdown
 extern g_rsdp_ptr
 extern matmul_q8_0_range_any
 extern q8b_n
@@ -78,6 +83,19 @@ extern deltanet_heads_range
     mov     qword [rel tp_next], 0
 %endmacro
 
+%define MAX_SSDT 16
+
+; TP_KICK: right after a job is published (lock xadd / lock inc on tp_gen, a
+; full barrier): wake the workers that halted. A worker increments
+; tp_sleepers (locked) before it re-checks tp_gen and halts, so either it
+; sees the new generation or this load sees it asleep. Clobbers rax, rcx, rdx.
+%macro TP_KICK 0
+    cmp     dword [rel tp_sleepers], 0
+    je      %%awake
+    call    tp_wake_all
+%%awake:
+%endmacro
+
 section .text
 
 global smp_init
@@ -97,6 +115,11 @@ global g_smp_apic_base
 global g_apic_x2
 global g_opt_x2apic
 global g_acpi_src
+global cpu_idle
+global g_idle_off
+global g_idle_ok
+global acpi_pwrbtn_poll
+global acpi_s5_off
 
 ; ----------------------------------------------------------------------------
 ; uint64 smp_init(uint64 max_threads in rdi; 0 = use all detected CPUs)
@@ -159,6 +182,8 @@ smp_init:
 
     ; Software-enable Local APIC (SVR bit 8 = 0x100, spurious vector 0xFF)
     call    apic_enable_svr
+    ; Idle support: LAPIC one-shot timer, masked 8259s
+    call    lapic_timer_init
 
     ; Read BSP Local APIC ID
     call    apic_read_id
@@ -308,6 +333,7 @@ smp_init:
     mov     [rel tp_n_threads], rax
 
 .done:
+    call    acpi_power_init
     mov     rax, [rel tp_n_threads]
     pop     r15
     pop     r14
@@ -392,6 +418,345 @@ apic_enable_svr:
     ret
 
 ; ----------------------------------------------------------------------------
+; ACPI fixed power button and S5 soft-off (FADT + DSDT \_S5). EC2 "stop"
+; presses the power button: without this the instance is force-stopped only
+; after a timeout of several minutes.
+; ----------------------------------------------------------------------------
+acpi_power_init:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    mov     rbx, [rel fadt_ptr]
+    test    rbx, rbx
+    jz      .ret
+    cmp     dword [rbx + 4], 116        ; FADT up to Flags
+    jb      .ret
+    test    dword [rbx + 112], 1 << 20  ; HW_REDUCED_ACPI: no PM1 blocks
+    jnz     .ret
+    mov     eax, [rbx + 56]             ; PM1a_EVT_BLK (I/O port)
+    test    eax, eax
+    jz      .ret
+    cmp     eax, 0xFFFF
+    ja      .ret
+    mov     [rel pm1a_evt], eax
+    movzx   ecx, byte [rbx + 88]        ; PM1_EVT_LEN: status, then enable
+    shr     ecx, 1
+    add     eax, ecx
+    mov     [rel pm1a_en], eax
+    mov     eax, [rbx + 64]             ; PM1a_CNT_BLK
+    mov     [rel pm1a_cnt], eax
+    mov     eax, [rbx + 68]             ; PM1b_CNT_BLK (0 = none)
+    mov     [rel pm1b_cnt], eax
+    ; ACPI mode (SCI_EN) if the firmware left the machine in legacy mode
+    mov     edx, [rel pm1a_cnt]
+    test    edx, edx
+    jz      .ret
+    in      ax, dx
+    test    eax, 1
+    jnz     .acpi_on
+    mov     edx, [rbx + 48]             ; SMI_CMD
+    mov     al, [rbx + 52]              ; ACPI_ENABLE
+    test    edx, edx
+    jz      .acpi_on
+    test    al, al
+    jz      .acpi_on
+    out     dx, al
+    mov     r12d, 300                   ; up to 300 ms for SCI_EN
+.acpi_wait:
+    mov     edx, [rel pm1a_cnt]
+    in      ax, dx
+    test    eax, 1
+    jnz     .acpi_on
+    mov     edi, 1000
+    call    delay_us
+    dec     r12d
+    jnz     .acpi_wait
+.acpi_on:
+    ; clear a stale PWRBTN_STS (write 1), set PWRBTN_EN: QEMU latches the
+    ; status only when enabled; the SCI it then raises stays masked (8259 /
+    ; I/O APIC), the bit is polled (acpi_pwrbtn_poll)
+    mov     edx, [rel pm1a_evt]
+    mov     ax, 1 << 8
+    out     dx, ax
+    mov     edx, [rel pm1a_en]
+    in      ax, dx
+    or      ax, 1 << 8
+    out     dx, ax
+    mov     dword [rel g_pwrbtn_ok], 1
+    ; \_S5 SLP_TYPa / SLP_TYPb from the DSDT (X_DSDT if present)
+    mov     eax, [rbx + 40]
+    cmp     dword [rbx + 4], 148
+    jb      .dsdt
+    mov     rcx, [rbx + 140]
+    test    rcx, rcx
+    jz      .dsdt
+    mov     rax, rcx
+.dsdt:
+    test    rax, rax
+    jz      .ssdt
+    mov     rdi, rax
+    call    acpi_find_s5
+.ssdt:
+    xor     r12d, r12d
+.ssdt_lp:
+    cmp     dword [rel s5_ok], 0
+    jne     .report
+    cmp     r12d, [rel n_ssdt]
+    jae     .report
+    lea     rax, [rel ssdt_ptrs]
+    mov     rdi, [rax + r12*8]
+    call    acpi_find_s5
+    inc     r12d
+    jmp     .ssdt_lp
+.report:
+    lea     rdi, [rel m_acpi_pm]
+    call    console_write_cstr
+    mov     edi, [rel pm1a_evt]
+    call    write_hex64_raw
+    lea     rdi, [rel m_acpi_cnt]
+    call    console_write_cstr
+    mov     edi, [rel pm1a_cnt]
+    call    write_hex64_raw
+    lea     rdi, [rel m_acpi_s5]
+    call    console_write_cstr
+    mov     edi, [rel s5_ok]
+    call    write_hex64_raw
+    lea     rdi, [rel m_acpi_nl]
+    call    console_write_cstr
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
+; acpi_find_s5(DSDT rdi): scan the AML for Name(_S5_, Package(){a, b, ...})
+acpi_find_s5:
+    mov     ecx, [rdi + 4]              ; length
+    lea     rsi, [rdi + rcx - 8]        ; last start that leaves room
+    add     rdi, 36
+.lp:
+    cmp     rdi, rsi
+    jae     .ret
+    cmp     dword [rdi], 0x5F35535F     ; "_S5_"
+    je      .name
+.next:
+    inc     rdi
+    jmp     .lp
+.name:
+    cmp     byte [rdi + 4], 0x12        ; PackageOp
+    jne     .next
+    movzx   eax, byte [rdi + 5]         ; PkgLength lead byte
+    shr     eax, 6                      ; extra length bytes
+    lea     rdi, [rdi + rax + 7]        ; skip PkgLength and NumElements
+    call    .elem
+    mov     [rel slp_typa], eax
+    call    .elem
+    mov     [rel slp_typb], eax
+    mov     dword [rel s5_ok], 1
+.ret:
+    ret
+.elem:                                  ; eax = value at rdi, advances rdi
+    movzx   eax, byte [rdi]
+    inc     rdi
+    cmp     eax, 0x0A                   ; BytePrefix
+    jne     .elem_op
+    movzx   eax, byte [rdi]
+    inc     rdi
+    ret
+.elem_op:                               ; ZeroOp 0 / OneOp 1 (as is)
+    and     eax, 7
+    ret
+
+; void acpi_pwrbtn_poll(void): power button pressed -> S5 (does not return).
+; Clobbers eax, edx (like check_reboot_key, which calls it).
+acpi_pwrbtn_poll:
+    cmp     dword [rel g_pwrbtn_ok], 0
+    je      .ret
+    mov     edx, [rel pm1a_evt]
+    in      ax, dx
+    test    eax, 1 << 8                 ; PWRBTN_STS
+    jnz     .pressed
+.ret:
+    ret
+.pressed:
+    and     rsp, -16
+    lea     rdi, [rel m_acpi_btn]
+    call    console_write_cstr
+    call    tp_shutdown
+    jmp     qemu_shutdown               ; S5 (acpi_s5_off), then legacy ports
+
+; void acpi_s5_off(void): enter S5 through PM1a/PM1b_CNT; returns only if the
+; FADT / \_S5 were not found (the caller then tries the QEMU / Bochs ports)
+acpi_s5_off:
+    cmp     dword [rel s5_ok], 0
+    je      .ret
+    mov     edx, [rel pm1a_cnt]
+    test    edx, edx
+    jz      .ret
+    in      ax, dx
+    and     eax, ~(7 << 10)
+    mov     ecx, [rel slp_typa]
+    and     ecx, 7
+    shl     ecx, 10
+    or      eax, ecx
+    or      eax, 1 << 13                ; SLP_EN
+    out     dx, ax
+    mov     edx, [rel pm1b_cnt]
+    test    edx, edx
+    jz      .wait
+    in      ax, dx
+    and     eax, ~(7 << 10)
+    mov     ecx, [rel slp_typb]
+    and     ecx, 7
+    shl     ecx, 10
+    or      eax, ecx
+    or      eax, 1 << 13
+    out     dx, ax
+.wait:
+    mov     edi, 100000                 ; 100 ms for the power to go
+    call    delay_us
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; Local APIC register access in either mode: lapic_wr(reg edi, value esi),
+; eax = lapic_rd(reg edi). x2APIC MSR = 0x800 + reg / 16. Clobber rax, rcx, rdx.
+; ----------------------------------------------------------------------------
+lapic_wr:
+    cmp     dword [rel g_apic_x2], 0
+    jne     .x2
+    mov     rax, [rel g_smp_apic_base]
+    mov     [rax + rdi], esi
+    ret
+.x2:
+    mov     ecx, edi
+    shr     ecx, 4
+    add     ecx, 0x800
+    mov     eax, esi
+    xor     edx, edx
+    wrmsr
+    ret
+
+lapic_rd:
+    cmp     dword [rel g_apic_x2], 0
+    jne     .x2
+    mov     rax, [rel g_smp_apic_base]
+    mov     eax, [rax + rdi]
+    ret
+.x2:
+    mov     ecx, edi
+    shr     ecx, 4
+    add     ecx, 0x800
+    rdmsr
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal (BSP): mask the legacy 8259 PICs (interrupts are enabled now, in
+; `sti; hlt`), set the LAPIC timer to one-shot / divide-by-16 / IRQ_VEC_TIMER,
+; count its ticks per ms against the TSC, and enable idle halts unless idle=0.
+; ----------------------------------------------------------------------------
+lapic_timer_init:
+    push    rbx
+    mov     al, 0xFF
+    out     0xA1, al
+    out     0x21, al
+    mov     rax, [rel g_tsc_hz]
+    imul    rax, rax, TP_SPIN_US
+    xor     edx, edx
+    mov     ecx, 1000000
+    div     rcx
+    mov     [rel tp_spin_tsc], rax
+    mov     edi, APIC_REG_TIMER_DIV
+    mov     esi, 0x3                    ; divide by 16
+    call    lapic_wr
+    mov     edi, APIC_REG_LVT_TIMER
+    mov     esi, IRQ_VEC_TIMER          ; one-shot, unmasked
+    call    lapic_wr
+    mov     edi, APIC_REG_TIMER_INIT
+    mov     esi, 0xFFFFFFFF
+    call    lapic_wr
+    mov     edi, 1000
+    call    delay_us
+    mov     edi, APIC_REG_TIMER_CUR
+    call    lapic_rd
+    mov     ebx, 0xFFFFFFFF
+    sub     ebx, eax                    ; ticks in 1 ms
+    mov     edi, APIC_REG_TIMER_INIT
+    xor     esi, esi                    ; stop
+    call    lapic_wr
+    mov     [rel lapic_ticks_ms], ebx
+    cmp     ebx, 1000                   ; no usable timer (< 1 MHz)
+    jb      .off
+    cmp     dword [rel g_idle_off], 0
+    jne     .off
+    mov     dword [rel g_idle_ok], 1
+.off:
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void cpu_idle(void) - the BSP's idle wait: arm the NIC interrupt and halt
+; until it (or any interrupt) arrives, at most IDLE_IRQ_US (IDLE_POLL_US when
+; the NIC has no interrupt). Returns at once when the NIC has work. Without
+; the LAPIC timer (net=echo boots no SMP) or with idle=0 it is one `pause`.
+; Callers poll all their sources again afterwards.
+; ----------------------------------------------------------------------------
+cpu_idle:
+    cmp     dword [rel g_idle_ok], 0
+    je      .spin
+    push    rbx
+    call    net_irq_arm                 ; -1 work pending, 0 no IRQ, 1 armed
+    test    eax, eax
+    js      .out
+    mov     ebx, IDLE_POLL_US
+    jz      .arm
+    mov     ebx, IDLE_IRQ_US
+.arm:
+    mov     eax, [rel lapic_ticks_ms]
+    imul    rax, rbx
+    xor     edx, edx
+    mov     ecx, 1000
+    div     rcx
+    mov     esi, eax
+    mov     edi, APIC_REG_TIMER_INIT
+    call    lapic_wr
+    sti                                 ; `sti; hlt`: no interrupt slips in between
+    hlt
+    cli
+    mov     edi, APIC_REG_TIMER_INIT
+    xor     esi, esi
+    call    lapic_wr
+.out:
+    pop     rbx
+    ret
+.spin:
+    pause
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: IPI IRQ_VEC_WAKE to all CPUs but this one (shorthand 11b, fixed).
+; Clobbers rax, rcx, rdx.
+; ----------------------------------------------------------------------------
+tp_wake_all:
+    cmp     dword [rel g_apic_x2], 0
+    jne     .x2
+    mov     rax, [rel g_smp_apic_base]
+.busy:
+    test    dword [rax + APIC_REG_ICR_LO], 1 << 12
+    jz      .send
+    pause
+    jmp     .busy
+.send:
+    mov     dword [rax + APIC_REG_ICR_LO], 0x000C4000 | IRQ_VEC_WAKE
+    ret
+.x2:
+    mov     ecx, 0x830                  ; IA32_X2APIC_ICR
+    mov     eax, 0x000C4000 | IRQ_VEC_WAKE
+    xor     edx, edx
+    wrmsr
+    ret
+
+; ----------------------------------------------------------------------------
 ; Internal: eax = this CPU's Local APIC ID. Checks this CPU's own mode, so it
 ; is correct on APs regardless of what the BSP uses. Clobbers rcx, rdx.
 ; ----------------------------------------------------------------------------
@@ -438,6 +803,9 @@ acpi_discover_madt:
     mov     dword [rel n_ap_ids], 0
     mov     dword [rel g_smp_total_cpus], 1
     mov     dword [rel g_acpi_src], ACPI_SRC_NONE
+    mov     qword [rel madt_ptr], 0
+    mov     qword [rel fadt_ptr], 0
+    mov     dword [rel n_ssdt], 0
 
     ; 0a. UEFI boot through the upstream loader: RSDP from the firmware
     ;     configuration table
@@ -507,18 +875,22 @@ acpi_discover_madt:
     xor     ecx, ecx
 .xsdt_lp:
     cmp     ecx, ebp
-    jae     .use_rsdt
+    jae     .xsdt_end
     mov     rax, [r12 + 36 + rcx*8]
     test    rax, rax
     jz      .xsdt_next
     mov     rdx, 0xF0000000
     cmp     rax, rdx
     jae     .xsdt_next
-    cmp     dword [rax], 0x43495041     ; "APIC"
-    je      .parse_madt
+    call    .note_table
 .xsdt_next:
     inc     ecx
     jmp     .xsdt_lp
+
+.xsdt_end:
+    mov     rax, [rel madt_ptr]
+    test    rax, rax
+    jnz     .parse_madt
 
 .use_rsdt:
     mov     r12d, [rbx + 16]            ; RSDT phys addr (32-bit)
@@ -536,17 +908,48 @@ acpi_discover_madt:
     xor     ecx, ecx
 .rsdt_lp:
     cmp     ecx, ebp
-    jae     .not_found
+    jae     .rsdt_end
     mov     eax, [r12 + 36 + rcx*4]
     test    eax, eax
     jz      .rsdt_next
     cmp     eax, 0xF0000000
     jae     .rsdt_next
-    cmp     dword [rax], 0x43495041     ; "APIC"
-    je      .parse_madt
+    call    .note_table
 .rsdt_next:
     inc     ecx
     jmp     .rsdt_lp
+
+; rax = an SDT: remember the first MADT ("APIC") and FADT ("FACP")
+.note_table:
+    cmp     dword [rax], 0x43495041     ; "APIC"
+    jne     .note_facp
+    cmp     qword [rel madt_ptr], 0
+    jne     .note_ret
+    mov     [rel madt_ptr], rax
+    ret
+.note_facp:
+    cmp     dword [rax], 0x50434146     ; "FACP"
+    jne     .note_ssdt
+    cmp     qword [rel fadt_ptr], 0
+    jne     .note_ret
+    mov     [rel fadt_ptr], rax
+    ret
+.note_ssdt:
+    cmp     dword [rax], 0x54445353     ; "SSDT" (\_S5 may live there)
+    jne     .note_ret
+    mov     edx, [rel n_ssdt]
+    cmp     edx, MAX_SSDT
+    jae     .note_ret
+    lea     r8, [rel ssdt_ptrs]
+    mov     [r8 + rdx*8], rax
+    inc     dword [rel n_ssdt]
+.note_ret:
+    ret
+
+.rsdt_end:
+    mov     rax, [rel madt_ptr]
+    test    rax, rax
+    jz      .not_found
 
 .parse_madt:
     ; rax = MADT ("APIC") table pointer
@@ -694,6 +1097,7 @@ ap_entry64:
     je      .ap_read_id
     call    apic_switch_x2
 .ap_read_id:
+    call    apic_enable_svr             ; accept the wake IPI
     call    apic_read_id
     cmp     eax, 255
     ja      .ap_id_done
@@ -705,10 +1109,35 @@ ap_entry64:
     ; Enter lock-free spin-barrier matmul worker loop (identical math to Phase 1!)
     xor     r13d, r13d                  ; my_gen = 0
 .worker_wait:
+    ; Spin TP_SPIN_US for the next job (jobs follow each other within
+    ; microseconds during inference), then halt until the wake IPI, so an
+    ; idle server leaves its vCPUs to the hypervisor.
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    add     rax, [rel tp_spin_tsc]
+    mov     r14, rax                    ; spin deadline
+.spin:
     mov     eax, [rel tp_gen]
     cmp     eax, r13d
     jne     .got_job
     pause
+    cmp     dword [rel g_idle_ok], 0
+    je      .spin
+    rdtsc
+    shl     rdx, 32
+    or      rax, rdx
+    cmp     rax, r14
+    jb      .spin
+    lock inc dword [rel tp_sleepers]
+    mov     eax, [rel tp_gen]
+    cmp     eax, r13d
+    jne     .woken                      ; published meanwhile (see TP_KICK)
+    sti                                 ; `sti; hlt`: no interrupt slips in between
+    hlt
+    cli
+.woken:
+    lock dec dword [rel tp_sleepers]
     jmp     .worker_wait
 
 .got_job:
@@ -796,6 +1225,7 @@ tp_shutdown:
     jle     .ret
     mov     dword [rel tp_stop], 1
     lock inc dword [rel tp_gen]
+    TP_KICK
 .ret:
     ret
 
@@ -843,6 +1273,7 @@ tp_matmul_q8_0:
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
     inc     r12d                        ; r12d = new_gen
+    TP_KICK
 
 .run_bsp_slice:
     ; the BSP takes chunks like the APs (tid 0)
@@ -944,6 +1375,7 @@ tp_run:
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
     inc     r12d
+    TP_KICK
     jmp     tp_matmul_q8_0.run_bsp_slice
 .run_single:
     mov     rax, rdi
@@ -977,6 +1409,7 @@ tp_gqa_attn:
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
     inc     r12d
+    TP_KICK
     jmp     tp_matmul_q8_0.run_bsp_slice
 
 .attn_single:
@@ -1003,6 +1436,7 @@ tp_deltanet:
     mov     r12d, 1
     lock xadd dword [rel tp_gen], r12d
     inc     r12d
+    TP_KICK
     jmp     tp_matmul_q8_0.run_bsp_slice
 .dn_single:
     mov     rsi, rdi                    ; h1 = n_heads
@@ -1100,6 +1534,12 @@ ap_trampoline_end:
 bits 64
 default rel
 
+m_acpi_pm:   db "[acpi] power button pm1_evt=0x", 0
+m_acpi_cnt:  db " pm1_cnt=0x", 0
+m_acpi_s5:   db " s5=", 0
+m_acpi_nl:   db 10, 0
+m_acpi_btn:  db 10, "[acpi] power button: powering off", 10, 0
+
 ; ============================================================================
 ; SMP & Spin-Barrier State (.bss — 0 bytes in ELF file)
 ; ============================================================================
@@ -1117,6 +1557,27 @@ tp_chunk:          resq 1
 
 alignb 64
 tp_next:           resq 1             ; next unclaimed row / item (own cache line)
+
+alignb 8
+madt_ptr:          resq 1
+fadt_ptr:          resq 1
+pm1a_evt:          resd 1
+pm1a_en:           resd 1
+pm1a_cnt:          resd 1
+pm1b_cnt:          resd 1
+slp_typa:          resd 1
+slp_typb:          resd 1
+s5_ok:             resd 1
+n_ssdt:            resd 1
+ssdt_ptrs:         resq MAX_SSDT
+g_pwrbtn_ok:       resd 1
+
+alignb 64
+tp_sleepers:       resd 1             ; workers halted (or about to) in .worker_wait
+g_idle_ok:         resd 1             ; 1 = idle halts on (LAPIC timer calibrated)
+g_idle_off:        resd 1             ; cmdline idle=0: spin like before
+lapic_ticks_ms:    resd 1
+tp_spin_tsc:       resq 1
 
 alignb 64
 tp_done_arr:       resb OS_MAX_CPUS * 64

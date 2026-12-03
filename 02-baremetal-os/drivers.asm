@@ -48,6 +48,9 @@ extern g_net_mode
 extern net_poll
 extern tcp_take_new_conn
 extern tcp_getc
+extern cpu_idle
+extern acpi_pwrbtn_poll
+extern acpi_s5_off
 extern net_greet
 
 ; ============================================================================
@@ -664,7 +667,8 @@ console_readline:
     cmp     eax, -1
     jne     .got_char
 .idle:
-    pause
+    call    acpi_pwrbtn_poll
+    call    cpu_idle                    ; halt until a frame or the timer
     jmp     .poll
 
 .got_char:
@@ -1045,6 +1049,9 @@ timer_ns:
 ; 5. Clean QEMU / Bochs / VirtualBox Poweroff
 ; ============================================================================
 qemu_shutdown:
+    ; ACPI S5 from the FADT / DSDT (EC2, any ACPI machine); returns if absent
+    and     rsp, -16
+    call    acpi_s5_off
     ; QEMU PIIX4 / i440fx / q35 ACPI S5 shutdown
     mov     dx, 0x604
     mov     ax, 0x2000
@@ -1253,6 +1260,7 @@ reboot_delay_us:
 ; void check_reboot_key(void) — poll COM1 once; Ctrl-R/BREAK resets the box.
 ; Other bytes typed while the model is busy are dropped. Clobbers eax, edx.
 check_reboot_key:
+    call    acpi_pwrbtn_poll            ; EC2 stop = ACPI power button
     call    serial_try_getc
     cmp     eax, REBOOT_KEY
     je      machine_reboot

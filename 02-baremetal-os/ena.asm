@@ -6,7 +6,9 @@
 ;   - plain MMIO register reads; device reset via CTRL / STAT
 ;   - 2-entry admin SQ / CQ, 2-entry AENQ with all events disabled
 ;   - a host information page (some firmware fails CREATE_CQ without it)
-;   - completion queues without interrupts (MSI-X vector 0xFFFFFFFF)
+;   - the RX completion queue raises MSI-X vector 1 (IRQ_VEC_NET on the
+;     BSP) when ena_irq_arm has unmasked it, so an idle server can halt;
+;     TX completions are polled (no interrupt, vector 0xFFFFFFFF)
 ;   - 32-entry TX and RX rings; the RX ring is kept completely full (newer
 ;     hardware hashes packets onto ring portions and drops into empty ones)
 ;   - id indirection, since completions may arrive out of order
@@ -19,6 +21,7 @@
 ;   int  ena_tx(const void *frame, len) -> 0 ok, -1 ring full
 ;   (rax = frame or 0, edx = len) ena_rx_poll(void)
 ;   void ena_rx_release(void)
+;   int  ena_irq_arm(void)              -> -1 frames waiting, 1 armed, 0 no IRQ
 ;   uint8 ena_mac[6]
 ; ============================================================================
 
@@ -65,6 +68,9 @@ extern pci_enable_bridges
 extern pci_assign_bar
 extern pci_bar
 extern pci_cfg_read32
+extern pci_cfg_write16
+extern pci_cfg_read16
+extern pci_find_cap
 extern mmio_map
 extern delay_us
 extern console_write_cstr
@@ -77,6 +83,7 @@ global ena_tx
 global ena_rx_poll
 global ena_rx_release
 global ena_mac
+global ena_irq_arm
 
 ; ----------------------------------------------------------------------------
 ; Register helpers (rbx-independent; use [ena_regs])
@@ -391,10 +398,13 @@ ena_init:
     lea     rdi, [rel m_nl]
     call    console_write_cstr
 
+    call    ena_msix_setup
+
     ; --- TX queue pair ---
     mov     r15d, 5
     lea     rdi, [rel tx_cqe]
     mov     esi, 2                      ; 8-byte TX completions = 2 words
+    mov     edx, 0xFFFFFFFF             ; no interrupt
     call    ena_create_cq
     test    eax, eax
     jnz     .fail
@@ -434,11 +444,51 @@ ena_init:
     mov     r15d, 7
     lea     rdi, [rel rx_cqe]
     mov     esi, 4                      ; 16-byte RX completions = 4 words
+    mov     edx, 0xFFFFFFFF
+    cmp     dword [rel ena_irq], 0
+    je      .rx_cq
+    mov     edx, 1                      ; MSI-X vector 1
+.rx_cq:
+    call    ena_create_cq
+    test    eax, eax
+    jz      .rx_cq_ok
+    cmp     dword [rel ena_irq], 0
+    je      .fail
+    mov     [rel msix_cq_st], eax
+    mov     dword [rel ena_irq], 0      ; refused with an interrupt: poll
+    lea     rdi, [rel rx_cqe]
+    mov     esi, 4
+    mov     edx, 0xFFFFFFFF
     call    ena_create_cq
     test    eax, eax
     jnz     .fail
+.rx_cq_ok:
     mov     [rel rx_cq_id], edx
     mov     [rel rx_cq_actual], ecx
+    mov     eax, [rel cq_unmask]
+    mov     [rel rx_unmask], eax
+    lea     rdi, [rel m_irq]
+    call    console_write_cstr
+    mov     edi, [rel ena_irq]
+    call    write_hex64_raw
+    lea     rdi, [rel m_msix_cap]
+    call    console_write_cstr
+    mov     edi, [rel msix_cap]
+    call    write_hex64_raw
+    lea     rdi, [rel m_msix_ctl]
+    call    console_write_cstr
+    mov     edi, [rel msix_ctl]
+    call    write_hex64_raw
+    lea     rdi, [rel m_msix_tbl]
+    call    console_write_cstr
+    mov     edi, [rel msix_tbl]
+    call    write_hex64_raw
+    lea     rdi, [rel m_status]
+    call    console_write_cstr
+    mov     edi, [rel msix_cq_st]
+    call    write_hex64_raw
+    lea     rdi, [rel m_nl]
+    call    console_write_cstr
     mov     r15d, 8
     mov     edi, 0x40                   ; direction RX
     mov     esi, 0x0101
@@ -565,28 +615,132 @@ ena_llq_config:
     pop     rbx
     ret
 
-; (eax status, edx = cq id, ecx = actual count)
-; ena_create_cq(ring rdi, entry words esi)
+; (eax status, edx = cq id, ecx = actual count; cq_unmask = the unmask
+; register offset) ena_create_cq(ring rdi, entry words esi, MSI-X vector edx
+; or 0xFFFFFFFF = no interrupt)
 ena_create_cq:
     push    rbx
     push    r12
-    sub     rsp, 8
+    push    r13
     mov     rbx, rdi
     mov     r12d, esi
+    mov     r13d, edx
     mov     edi, OP_CREATE_CQ
     call    ena_req
-    mov     byte [rax + 4], 0           ; no interrupts
+    mov     byte [rax + 4], 0           ; cq_caps_1: no interrupts
+    cmp     r13d, 0xFFFFFFFF
+    je      .caps
+    mov     byte [rax + 4], 0x20        ; interrupt_mode_enabled
+.caps:
     mov     [rax + 5], r12b             ; entry size (words)
     mov     word [rax + 6], ENA_COUNT
-    mov     dword [rax + 8], 0xFFFFFFFF ; MSI-X vector: none
+    mov     [rax + 8], r13d             ; MSI-X vector
     mov     [rax + 12], rbx
     mov     rdi, rax
     call    ena_admin
+    mov     ecx, [rdx + 20]             ; interrupt unmask register offset
+    mov     [rel cq_unmask], ecx
     movzx   ecx, word [rdx + 10]        ; actual count
     movzx   edx, word [rdx + 8]         ; id
-    add     rsp, 8
+    pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; ena_msix_setup: MSI-X table entry 1 -> IRQ_VEC_NET, fixed, to the BSP;
+; entry 0 (admin queue / AENQ, polled here) stays masked. Sets ena_irq = 1.
+ena_msix_setup:
+    push    rbx
+    push    r12
+    push    r13
+    mov     dword [rel ena_irq], 0
+    mov     ebx, [rel ena_bdf]
+    mov     edi, ebx
+    mov     esi, 0x11                   ; MSI-X capability
+    xor     edx, edx
+    call    pci_find_cap
+    test    eax, eax
+    jz      .ret
+    mov     r12d, eax                   ; capability offset
+    mov     [rel msix_cap], eax
+    mov     edi, ebx
+    lea     esi, [r12d + 2]
+    call    pci_cfg_read16              ; message control
+    mov     [rel msix_ctl], eax
+    and     eax, 0x7FF                  ; table size - 1
+    jz      .ret                        ; need entries 0 and 1
+    mov     edi, ebx
+    lea     esi, [r12d + 4]
+    call    pci_cfg_read32              ; table offset | BIR
+    mov     r13d, eax
+    mov     [rel msix_tbl], eax
+    mov     edi, ebx
+    mov     esi, r13d
+    and     esi, 7
+    call    pci_assign_bar              ; EC2 m7i-flex: BAR 1 unassigned
+    mov     edi, ebx
+    mov     esi, r13d
+    and     esi, 7
+    call    pci_bar
+    test    rax, rax
+    jz      .ret
+    push    rax
+    mov     rdi, rax
+    mov     rsi, rdx
+    xor     edx, edx
+    call    mmio_map                    ; UC (already mapped for BAR 0 / 2)
+    pop     rax
+    and     r13d, -8
+    add     r13, rax                    ; table
+    mov     dword [r13 + 12], 1         ; entry 0: masked
+    mov     eax, 1
+    cpuid
+    shr     ebx, 24                     ; initial (BSP) APIC ID
+    shl     ebx, 12
+    or      ebx, 0xFEE00000
+    mov     [r13 + 16], ebx             ; entry 1: address
+    mov     dword [r13 + 20], 0
+    mov     dword [r13 + 24], IRQ_VEC_NET ; fixed, edge
+    mov     dword [r13 + 28], 0         ; unmasked
+    mov     ebx, [rel ena_bdf]
+    mov     edi, ebx
+    lea     esi, [r12d + 2]
+    call    pci_cfg_read16
+    and     eax, ~(1 << 14)             ; function mask off
+    or      eax, 1 << 15                ; MSI-X enable
+    mov     edx, eax
+    mov     edi, ebx
+    lea     esi, [r12d + 2]
+    call    pci_cfg_write16
+    mov     dword [rel ena_irq], 1
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; int ena_irq_arm(void): unmask the RX completion interrupt (it masks itself
+; when it fires) -> 1; -1 if a completion is already there (it may have
+; arrived before the unmask without an interrupt); 0 without MSI-X.
+ena_irq_arm:
+    xor     eax, eax
+    cmp     dword [rel ena_irq], 0
+    je      .ret
+    mov     rax, [rel ena_regs]
+    mov     ecx, [rel rx_unmask]
+    mov     dword [rax + rcx], 1 << 30  ; unmask, no moderation delay
+    mfence
+    mov     eax, [rel rx_cq_cons]
+    and     eax, [rel rx_cq_mask]
+    shl     eax, 4
+    lea     rcx, [rel rx_cqe]
+    movzx   eax, byte [rcx + rax + 3]
+    xor     eax, [rel rx_cq_phase]
+    test    eax, 1
+    mov     eax, 1
+    jnz     .ret                        ; phase not flipped: nothing new
+    mov     eax, -1
+.ret:
     ret
 
 ; (eax status, edx = doorbell offset, ecx = llqe offset)
@@ -868,6 +1022,10 @@ m_feat:     db "[ena] features=0x", 0
 m_mtu:      db " mtu=0x", 0
 m_llq:      db "[ena] llq=", 0
 m_up:       db "[ena] queues up (TX 32, RX 32)", 10, 0
+m_irq:      db "[ena] rx msi-x=", 0
+m_msix_cap: db " cap=0x", 0
+m_msix_ctl: db " ctl=0x", 0
+m_msix_tbl: db " tbl=0x", 0
 m_fail:     db "[ena] FAILED at step 0x", 0
 m_status:   db " status=0x", 0
 m_nl:       db 10, 0
@@ -906,6 +1064,13 @@ ena_bdf:        resd 1
 ena_features:   resd 1
 ena_mtu:        resd 1
 ena_llq:        resd 1
+ena_irq:        resd 1                  ; 1 = RX CQ on MSI-X vector 1
+cq_unmask:      resd 1
+rx_unmask:      resd 1
+msix_cap:       resd 1
+msix_ctl:       resd 1
+msix_tbl:       resd 1
+msix_cq_st:     resd 1
 aq_prod:        resd 1
 acq_cons:       resd 1
 acq_phase:      resd 1

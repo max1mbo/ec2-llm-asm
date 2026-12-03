@@ -112,6 +112,8 @@ extern g_boot_proto
 extern g_acpi_src
 extern g_apic_x2
 extern g_opt_x2apic
+extern g_idle_off
+extern cpu_idle
 extern g_tsc_src
 extern hv_sig
 extern g_smp_online_cpus
@@ -212,7 +214,7 @@ kernel_main:
     call    write_cstr
 .echo_lp:
     call    net_poll
-    pause
+    call    cpu_idle
     jmp     .echo_lp
 .not_echo:
 
@@ -2282,13 +2284,27 @@ parse_cmdline:
     lea     rsi, [rel key_amx]
     call    str_eq
     test    eax, eax
-    jz      .chk_net
+    jz      .chk_idle
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     test    eax, eax
     setz    al
     movzx   eax, al
     mov     [rel g_amx_off], eax         ; amx=0: VNNI batched kernel
+    jmp     .tok_lp
+
+.chk_idle:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_idle]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_net
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    test    eax, eax
+    setz    al
+    movzx   eax, al
+    mov     [rel g_idle_off], eax        ; idle=0: spin instead of halting
     jmp     .tok_lp
 
 .chk_net:
@@ -2742,6 +2758,7 @@ key_x2apic:       db "x2apic", 0
 key_batch:        db "batch", 0
 key_vnni:         db "vnni", 0
 key_amx:          db "amx", 0
+key_idle:         db "idle", 0
 key_net:          db "net", 0
 key_ip:           db "ip", 0
 key_userdata:     db "userdata", 0

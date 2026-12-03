@@ -122,6 +122,22 @@
 %define APIC_REG_ESR        0x280
 %define APIC_REG_ICR_LO     0x300
 %define APIC_REG_ICR_HI     0x310
+%define APIC_REG_EOI        0x0B0
+%define APIC_REG_LVT_TIMER  0x320
+%define APIC_REG_TIMER_INIT 0x380
+%define APIC_REG_TIMER_CUR  0x390
+%define APIC_REG_TIMER_DIV  0x3E0
+
+; Interrupt vectors (only taken inside `sti; hlt`, see cpu_idle)
+%define IRQ_VEC_NET         0x40            ; ENA RX completion queue (MSI-X)
+%define IRQ_VEC_TIMER       0xEF            ; LAPIC one-shot timer (idle timeout)
+%define IRQ_VEC_WAKE        0xF0            ; IPI: new pool job for sleeping APs
+
+; Idle: an AP worker spins this long for the next job before it halts; the
+; BSP's idle wait ends after IDLE_IRQ_US with NIC interrupts, else IDLE_POLL_US
+%define TP_SPIN_US          2000
+%define IDLE_IRQ_US         10000
+%define IDLE_POLL_US        1000
 
 ; --- SMP AP Trampoline physical addresses (low memory < 1 MiB) ---
 %define TRAMP_BASE          0x00008000

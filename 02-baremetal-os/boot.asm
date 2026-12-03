@@ -29,6 +29,8 @@ extern serial_putc
 extern console_write_cstr
 extern g_vga_base
 extern write_hex64_raw
+extern g_apic_x2
+extern g_smp_apic_base
 
 global _start
 global enable_avx_fpu
@@ -637,16 +639,27 @@ enable_avx_fpu:
     ret
 
 ; ----------------------------------------------------------------------------
-; Minimal 64-bit Exception IDT (vectors 0..31) for clean fault diagnostics
+; 64-bit IDT: exceptions 0..31 report and halt; vectors 32..254 (LAPIC
+; timer, wake IPI, NIC MSI-X) only send EOI - they exist to end a `hlt` -
+; and 255 (spurious) returns without EOI. Interrupts are enabled only around
+; `sti; hlt` (cpu_idle, the idle AP workers), everything else runs with IF=0.
 ; ----------------------------------------------------------------------------
 idt_setup_and_load:
     lea     rdi, [rel idt64]
     lea     rsi, [rel isr_stub_table]
     xor     ecx, ecx
 .fill:
-    cmp     ecx, 32
+    cmp     ecx, 256
     jae     .load
-    mov     rax, [rsi + rcx*8]          ; handler address
+    lea     rax, [rel isr_irq]
+    cmp     ecx, 255
+    jne     .not_spur
+    lea     rax, [rel isr_spurious]
+.not_spur:
+    cmp     ecx, 32
+    jae     .set
+    mov     rax, [rsi + rcx*8]          ; exception handler address
+.set:
     mov     [rdi + 0], ax               ; offset 15..0
     mov     word [rdi + 2], 0x08        ; 64-bit code selector
     mov     byte [rdi + 4], 0           ; IST = 0
@@ -696,6 +709,34 @@ isr_common:
     cli
     hlt
     jmp     .hang
+
+; External interrupt (vectors 32..254): EOI to this CPU's Local APIC, return.
+; Only taken inside `sti; hlt`, so the interrupted code is a halted loop.
+isr_irq:
+    push    rax
+    push    rcx
+    push    rdx
+    cmp     dword [rel g_apic_x2], 0
+    jne     .x2
+    mov     rax, [rel g_smp_apic_base]
+    test    rax, rax
+    jz      .out
+    mov     dword [rax + 0xB0], 0       ; xAPIC EOI
+    jmp     .out
+.x2:
+    mov     ecx, 0x80B                  ; IA32_X2APIC_EOI
+    xor     eax, eax
+    xor     edx, edx
+    wrmsr
+.out:
+    pop     rdx
+    pop     rcx
+    pop     rax
+    iretq
+
+; Spurious interrupt (vector 255): no EOI
+isr_spurious:
+    iretq
 
 %macro ISR_NOERR 1
 isr_stub_%1:
@@ -761,7 +802,7 @@ gdt64_ptr:
 
 align 8
 idt64_ptr:
-    dw 32 * 16 - 1
+    dw 256 * 16 - 1
     dq idt64
 
 align 8
@@ -790,7 +831,7 @@ pdpt_table:     resb 4096
 pd_tables:      resb 16 * 4096           ; 16 x 512 x 2 MiB = 16 GiB identity map
 
 alignb 16
-idt64:          resb 32 * 16
+idt64:          resb 256 * 16
 
 alignb 16
 bsp_stack:      resb BSP_STACK_SIZE

@@ -434,14 +434,25 @@ pci_assign_bar:
 .place:
     cmp     rax, rdx
     ja      .fail                       ; window disabled
+    mov     [rsp], rdx                  ; window limit
+.align:
     lea     rcx, [r13 - 1]
     add     rax, rcx
     not     rcx
     and     rax, rcx                    ; aligned base
     lea     rcx, [rax + r13 - 1]
-    cmp     rcx, rdx
+    cmp     rcx, [rsp]
     ja      .fail                       ; does not fit
     mov     rbp, rax
+    ; not over another BAR of this device (EC2 m7i-flex leaves ENA's
+    ; BAR 0, 1 (MSI-X) and 2 unassigned, two of them in one window)
+    mov     edi, ebx
+    mov     esi, r12d
+    mov     rdx, rbp
+    mov     rcx, r13
+    call    bar_overlap
+    test    rax, rax
+    jnz     .align                      ; retry after the overlapping BAR
     ; write BAR (memory decode off meanwhile)
     mov     edi, ebx
     mov     esi, 0x04
@@ -475,6 +486,63 @@ pci_assign_bar:
     mov     rax, rbp
     jmp     .ret
 .fail:
+    xor     eax, eax
+.ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; rax = end of the first assigned memory BAR of bdf edi, other than index
+; esi, that overlaps [rdx, rdx + rcx); 0 if none
+bar_overlap:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     ebx, edi
+    mov     r12d, esi
+    mov     r13, rdx
+    mov     r14, rcx
+    xor     r15d, r15d                  ; BAR index
+.lp:
+    cmp     r15d, 6
+    jae     .none
+    mov     edi, ebx
+    lea     esi, [r15d * 4 + 0x10]
+    call    pci_cfg_read32
+    mov     ebp, 1                      ; BAR slots taken by this one
+    test    eax, 1
+    jnz     .next                       ; I/O
+    and     eax, 6
+    cmp     eax, 4
+    jne     .chk
+    mov     ebp, 2                      ; 64-bit
+.chk:
+    cmp     r15d, r12d
+    je      .next
+    mov     edi, ebx
+    mov     esi, r15d
+    call    pci_bar                     ; rax base, rdx size
+    test    rax, rax
+    jz      .next
+    lea     rcx, [r13 + r14]
+    cmp     rax, rcx
+    jae     .next                       ; starts after the range
+    add     rax, rdx                    ; end
+    cmp     rax, r13
+    ja      .ret                        ; ends inside: overlap
+.next:
+    add     r15d, ebp
+    jmp     .lp
+.none:
     xor     eax, eax
 .ret:
     add     rsp, 8

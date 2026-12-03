@@ -48,6 +48,7 @@ extern tcp_take_new_conn
 extern sys_mmap_anon
 extern timer_ns
 extern check_reboot_key
+extern cpu_idle
 extern write_cstr
 extern write_u64
 extern parse_f32
@@ -118,7 +119,7 @@ http_serve:
     call    tcp_close
     jmp     .loop
 .idle:
-    pause
+    call    cpu_idle                    ; halt until a frame (or the timer)
     jmp     .loop
 
 ; ----------------------------------------------------------------------------

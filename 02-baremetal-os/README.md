@@ -212,6 +212,7 @@ Pass via QEMU `-append "..."`, `make os-run CMDLINE='...'`, or `make os-iso CMDL
 | `logits=0\|1` | `0` | qwen35 kernel only: print the top-5 logits (`LG id:f32bits`) of every sampled token |
 | `batch=N` | `32` | Prefill chunk size (`0`/`1` = token by token); batched prefill is bit-identical |
 | `x2apic=0\|1` | `0` | Force x2APIC (MSR) mode on all cores (testing; auto-detected otherwise) |
+| `idle=0\|1` | `1` | `1`: idle cores halt (`hlt`): an AP worker after 2 ms without a job, woken by an IPI with the next one; the BSP between requests, woken by the NIC's RX interrupt (ENA MSI-X) or after 10 ms (1 ms without a NIC interrupt). `0`: spin as before (every vCPU at 100% even when idle) |
 | `net=echo\|chat\|http` | off | TCP/IP: `echo` = model-free TCP echo server (no model module needed); `chat` = the REPL also serves one TCP client (input + mirrored output); `http` = OpenAI-compatible API instead of the REPL (`http.asm`: `POST /v1/chat/completions` with SSE streaming, `GET /v1/models`; the KV cache is reused across requests for the common prompt prefix) |
 | `ip=a.b.c.d` | DHCP | Static IPv4 address; without it the address comes from DHCP (the reply's source MAC is the gateway) |
 | `userdata=1` | off | With `net=`: read EC2 user-data over IMDSv2 at boot (`imds.asm`) and parse it as more cmdline options, before the model is loaded (`ctx=`, `threads=`, ... apply; `ip=` is ignored) |
