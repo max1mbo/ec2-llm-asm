@@ -82,7 +82,12 @@ default rel
 ; Batched prefill activations: PREFILL_BATCH_MAX tokens x K <= PREFILL_MAX_K,
 ; slot strides Q8B_XQ_STRIDE / Q8B_XS_STRIDE (constants.inc).
 %include "constants.inc"
+%include "amx.inc"
 %define Q8B_MAX_N     PREFILL_BATCH_MAX
+
+%if HAVE_AMX
+extern g_amx, amx_detect, amx_prep_slot, matmul_q8_0_amx_range
+%endif
 
 section .text
 
@@ -1178,6 +1183,10 @@ q8b_prep_slot:
     add     rax, 64
     jmp     .plp
 .pdone:
+%if HAVE_AMX
+    cmp     dword [rel g_amx], 0
+    jne     amx_prep_slot
+%endif
     vzeroupper
 .pret:
     ret
@@ -1431,9 +1440,13 @@ matmul_detect_vnni:
     xor     r8d, 1                      ; allowed unless g_vnni_off
 .dno:
     mov     [rel g_vnni], r8d
-    mov     eax, r8d
     pop     rbx
+%if HAVE_AMX
+    jmp     amx_detect
+%else
+    mov     eax, r8d
     ret
+%endif
 
 %else
 ; AVX1 or VNNI=0 build: no AVX512 code in the binary; the batched path uses
@@ -1460,6 +1473,12 @@ matmul_q8_0_range_any:
     je      matmul_q8_0_batch_range
     test    rcx, 127
     jnz     matmul_q8_0_batch_range
+%if HAVE_AMX
+    cmp     dword [rel g_amx], 0
+    je      matmul_q8_0_vnni_range
+    cmp     qword [rel q8b_n], AMX_MIN_N
+    jae     matmul_q8_0_amx_range
+%endif
     jmp     matmul_q8_0_vnni_range
 %endif
 %else

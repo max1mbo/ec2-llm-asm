@@ -582,6 +582,7 @@ check_cpu_features:
 ; Clears CR0.EM, sets CR0.MP, sets CR4.OSFXSR|OSXMMEXCPT|OSXSAVE, sets XCR0=7,
 ; initializes x87 and MXCSR (0x1F80: round-to-nearest-even, exceptions masked).
 ; ----------------------------------------------------------------------------
+%include "amx.inc"
 enable_avx_fpu:
     mov     rax, cr0
     and     ax, 0xFFFB                  ; clear CR0.EM (bit 2)
@@ -620,14 +621,21 @@ enable_avx_fpu:
     mov     ebx, eax
     and     ebx, 0xE0                   ; opmask | ZMM_Hi256 | Hi16_ZMM
     cmp     ebx, 0xE0
-    je      .xcr_avx512
+    jne     .xcr_none
+%if HAVE_AMX
+    and     eax, AMX_TILE_XCR0          ; both tile-state bits must be supported
+    cmp     eax, AMX_TILE_XCR0
+    jne     .xcr_avx512
+    or      ebx, eax
+%endif
+    jmp     .xcr_avx512
 .xcr_none:
     xor     ebx, ebx                    ; (every cpuid above clobbers EBX)
 .xcr_avx512:
     xor     ecx, ecx                    ; XCR0
     xgetbv
     or      eax, 7                      ; x87 (bit 0) | SSE (bit 1) | AVX (bit 2)
-    or      eax, ebx                    ; + AVX-512 state if supported
+    or      eax, ebx                    ; + AVX-512 and tile state if supported
     xsetbv
     pop     rbx
 %else

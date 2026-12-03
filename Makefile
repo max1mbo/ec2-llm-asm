@@ -44,6 +44,8 @@ AVX1    ?= 0
 # VNNI=0: no AVX512-VNNI batched-prefill kernel in the binaries (it is chosen
 # at run time otherwise, so the default build also runs on CPUs without it)
 VNNI    ?= 1
+# AMX=0: omit the AMX prefill kernels (otherwise selected at run time).
+AMX     ?= 1
 # SSE2=1: x86-64 BASELINE build of the bare-metal OS only (`make os`): no AVX/AVX2/FMA/F16C/
 # SSSE3 at all, so it runs on any x86-64 CPU (Core 2, Athlon 64/Phenom, ...). Implies
 # FAST_Q8=1 and uses shared/matmul_sse2.asm. The Linux phases are not ported:
@@ -78,24 +80,25 @@ ifeq ($(filter 1 2 3 4,$(CHAT_SESSIONS)),)
 $(error CHAT_SESSIONS must be an integer from 1 to 4)
 endif
 
-# Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_vnni_$(VNNI)
+# Track compile-time toggles so changing them rebuilds cleanly.
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_vnni_$(VNNI)_amx_$(AMX)
 CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DVNNI=$(VNNI) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DVNNI=$(VNNI) -DAMX=$(AMX) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 P1_DIR  := 01-qwen3-inference
 TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
 TEST_Q4 := $(BUILD)/test_q4
+P1_MATMUL_OBJS := $(addprefix $(BUILD)/,matmul.o amx_matmul.o amx_attn.o)
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
+	$(P1_MATMUL_OBJS) \
 	$(BUILD)/threads.o \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/pretok.o \
@@ -106,13 +109,13 @@ P1_OBJS := $(P1_SHARED_OBJS) $(BUILD)/main.o
 TEST_OBJS := \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
+	$(P1_MATMUL_OBJS) \
 	$(BUILD)/test_math.o
 
 TEST_Q4_OBJS := \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
+	$(P1_MATMUL_OBJS) \
 	$(BUILD)/test_q4.o
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
@@ -124,7 +127,7 @@ OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
 OS_DISK    := $(BUILD)/asm-llm-os$(OS_SUFFIX).img
 OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DVNNI=$(VNNI) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DSSE2=$(SSE2) -DVNNI=$(VNNI) -DAMX=$(AMX) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(MODEL_ARCH),qwen35)
 OS_AFLAGS  += -DQWEN35=1
 endif
@@ -147,6 +150,8 @@ OS_OBJS := \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
+	$(OS_BUILD)/amx_matmul.o \
+	$(OS_BUILD)/amx_attn.o \
 	$(OS_BUILD)/tokenizer.o \
 	$(OS_BUILD)/pretok.o \
 	$(OS_BUILD)/transformer.o \
@@ -193,6 +198,7 @@ $(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/is
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/pretok.o: $(SHARED_DIR)/unicode.inc
+$(addprefix $(BUILD)/,matmul.o amx_matmul.o amx_attn.o threads.o transformer.o): $(SHARED_DIR)/amx.inc
 
 $(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD)
 	$(NASM) $(AFLAGS) $< -o $@
@@ -218,11 +224,25 @@ test-q4: $(TEST_Q4)
 
 # AVX512-VNNI batched matmul: bit-identical to the AVX2 kernel, + GMAC/s
 # (needs a C compiler; skips itself on a CPU without AVX512-VNNI)
-test-vnni: $(BUILD)/matmul.o
+test-vnni: $(P1_MATMUL_OBJS)
 	@test "$(VNNI)" != 0 -a "$(AVX1)" != 1 || { echo "test-vnni needs the VNNI kernel (not VNNI=0 / AVX1=1)" >&2; exit 2; }
-	$(CC) -O2 -no-pie -o $(BUILD)/matmul_vnni tests/kernels/matmul_vnni.c $(BUILD)/matmul.o
+	$(CC) -O2 -no-pie -Wl,--gc-sections -o $(BUILD)/matmul_vnni tests/kernels/matmul_vnni.c $^
 	@for a in "64 1024 25" "33 1024 1" "7 2048 30" "4096 1024 25 28" "1024 3072 25 28" "256 12288 32"; do \
 		$(BUILD)/matmul_vnni $$a || exit 1; done
+
+.PHONY: test-amx test-attn-amx amx-test-guard
+amx-test-guard:
+	@test "$(AMX)" = 1 -a "$(VNNI)" = 1 -a "$(FAST_Q8)" = 1 -a "$(AVX1)" != 1 || { echo "AMX tests need AMX=1 VNNI=1 FAST_Q8=1 AVX1=0" >&2; exit 2; }
+
+test-amx: $(P1_MATMUL_OBJS) | amx-test-guard
+	$(CC) -O2 -no-pie -Wl,--gc-sections -o $(BUILD)/matmul_amx tests/kernels/matmul_amx.c $^ -lm
+	@for a in "64 1024 37" "70 2048 1" "64 1152 17" "32 1024 33" "1024 1024 128 28" "1024 3072 128 28" "256 12288 128"; do \
+		$(BUILD)/matmul_amx $$a || exit 1; done
+
+test-attn-amx: $(P1_MATMUL_OBJS) | amx-test-guard
+	$(CC) -O2 -no-pie -Wl,--gc-sections -o $(BUILD)/attn_amx tests/kernels/attn_amx.c $^ -lm
+	@for a in "1 0" "8 0" "5 3" "32 0" "17 40" "32 31" "32 100" "9 1000" "32 2016"; do \
+		$(BUILD)/attn_amx $$a || exit 1; done
 
 check: $(TARGET)
 	ls -la $(TARGET)
@@ -246,6 +266,14 @@ $(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(SHARED_DIR)/s
 
 $(OS_BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/amx_matmul.o: $(SHARED_DIR)/amx_matmul.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/amx_attn.o: $(SHARED_DIR)/amx_attn.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(addprefix $(OS_BUILD)/,boot.o kernel.o smp.o matmul.o amx_matmul.o amx_attn.o transformer.o): $(SHARED_DIR)/amx.inc
 
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@

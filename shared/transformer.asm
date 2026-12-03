@@ -26,6 +26,11 @@ bits 64
 default rel
 
 %include "constants.inc"
+%include "amx.inc"
+
+%if HAVE_AMX
+extern amx_attn_try, amx_attn_free
+%endif
 %include "isa.inc"
 %ifndef SSE2
 %define SSE2 0
@@ -831,6 +836,10 @@ model_init:
     mov     qword [rbx + CTX_BB_X], 0
     mov     qword [rbx + CTX_BB_SCR], 0
     mov     qword [rbx + CTX_BB_SCRQ], 0
+%if HAVE_AMX
+    mov     qword [rbx + CTX_BB_SCR_AMX], 0
+    mov     qword [rbx + CTX_BB_SCR_AMX_SIZE], 0
+%endif
     mov     rdi, [rbx + CTX_DIM]
     shl     rdi, 3                      ; 2 x dim x 4 (X, XB)
     mov     rax, [rbx + CTX_Q_DIM]
@@ -1459,6 +1468,9 @@ model_check:
 model_free:
     push    rbx
     lea     rbx, [rel g_ctx]
+%if HAVE_AMX
+    call    amx_attn_free
+%endif
 %if PREFILL_BATCHED
     ; Batched-prefill buffers (separate mmaps from the arena): BB_X is the
     ; whole activation block, BB_SCR / BB_SCRQ the per-thread score rows.
@@ -2674,6 +2686,16 @@ transformer_forward_batch:
     mov     [rel fb_items], rcx
     cmp     qword [rel ga_pair], 0
     je      .att_items
+%if HAVE_AMX
+    mov     rdi, rcx
+    mov     rsi, [rsp + 136]
+    mov     rdx, [rel fb_pos0]
+    mov     rcx, [rel fb_kv]
+    mov     r8, [rel fb_packed]
+    call    amx_attn_try
+    test    eax, eax
+    jnz     .att_done
+%endif
     call    attn_scrq                   ; blocked pass: score rows per thread
     test    rax, rax
     jz      .att_items

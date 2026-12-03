@@ -313,7 +313,9 @@
 %define CTX_BB_X_SIZE       512         ; uint64: bytes of the CTX_BB_X block (for model_free)
 %define CTX_BB_SCR_SIZE     520         ; uint64: bytes of the CTX_BB_SCR mapping (for model_free)
 %define CTX_BB_SCRQ_SIZE    528         ; uint64: bytes of the CTX_BB_SCRQ mapping (for model_free)
-%define CTX_SIZE            536
+%define CTX_BB_SCR_AMX      536         ; per-thread AMX-BF16 attention scratch (lazy)
+%define CTX_BB_SCR_AMX_SIZE 544         ; bytes in that mapping
+%define CTX_SIZE            552
 %endif
 
 ; --- Batched prefill ---

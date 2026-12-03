@@ -34,6 +34,10 @@ extern qemu_shutdown
 extern g_rsdp_ptr
 extern matmul_q8_0_range_any
 extern q8b_n
+%include "amx.inc"
+%if HAVE_AMX
+extern g_amx
+%endif
 %if FAST_Q8
 extern quantize_x_q8_0
 extern gqa_attn_range
@@ -64,6 +68,7 @@ extern deltanet_heads_range
     pop     rax
     cmp     rax, rcx
     cmova   rax, rcx
+    AMX_ALIGN_CHUNK
 %%nocap:
 %if FAST_Q8 == 0
     add     rax, 3

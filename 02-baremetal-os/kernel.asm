@@ -15,6 +15,7 @@ default rel
 %include "constants.inc"
 %include "os_constants.inc"
 %include "isa.inc"
+%include "amx.inc"
 %include "uefi_handoff.inc"
 
 %ifndef MAX_CHAT_SESSIONS
@@ -106,6 +107,10 @@ extern kv_trim
 extern g_kv_pool_blocks
 extern g_kv_free_blocks
 extern g_vnni_off
+extern g_amx, g_amx_off
+%if HAVE_AMX
+extern g_attn_amx_fn
+%endif
 extern g_vnni
 extern matmul_detect_vnni
 extern net_init
@@ -712,7 +717,7 @@ kernel_main:
     jmp     .repl_loop
 
 .chk_knobs:
-    ; A/B knobs: /vnni 0|1, /batch 0|1 (same host, no reboot)
+    ; A/B knobs: /vnni 0|1, /batch 0|1, /amx 0|1 (same host, no reboot)
     xor     ebx, ebx
 .knob_lp:
     lea     rax, [rel knob_tab]
@@ -726,11 +731,20 @@ kernel_main:
     inc     ebx
     jmp     .knob_lp
 .knob_hit:
+    cmp     ebx, 4
+    jae     .knob_amx
     cmp     ebx, 2
     jae     .knob_batch
     mov     eax, ebx
     xor     eax, 1
     mov     [rel g_vnni_off], eax        ; entries 0, 1 = /vnni 0, /vnni 1
+    call    matmul_detect_vnni
+    jmp     .knob_show
+.knob_amx:
+    mov     eax, ebx
+    and     eax, 1
+    xor     eax, 1
+    mov     [rel g_amx_off], eax        ; entries 4, 5 = /amx 0, /amx 1
     call    matmul_detect_vnni
     jmp     .knob_show
 .knob_batch:
@@ -756,6 +770,22 @@ kernel_main:
     test    esi, esi
     cmovz   esi, eax                    ; 0 = default
     call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_knob_amx]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_amx]
+    call    write_u64
+%if HAVE_AMX
+    mov     edi, 1
+    lea     rsi, [rel msg_knob_amx_bf16]
+    call    write_cstr
+    mov     edi, 1
+    xor     esi, esi
+    cmp     qword [rel g_attn_amx_fn], 0
+    setne   sil
+    call    write_u64
+%endif
     mov     edi, 1
     lea     rsi, [rel msg_knob_end]
     call    write_cstr
@@ -2209,6 +2239,12 @@ print_boot_banner:
     lea     rsi, [rel ban_vnni]
     call    write_cstr
 .no_vnni:
+    cmp     dword [rel g_amx], 0
+    je      .no_amx
+    mov     edi, 1
+    lea     rsi, [rel ban_amx]
+    call    write_cstr
+.no_amx:
     mov     edi, 1
     lea     rsi, [rel ban_tsc]
     call    write_cstr
@@ -2858,13 +2894,27 @@ parse_cmdline:
     lea     rsi, [rel key_vnni]
     call    str_eq
     test    eax, eax
-    jz      .chk_idle
+    jz      .chk_amx
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     test    eax, eax
     setz    al
     movzx   eax, al
     mov     [rel g_vnni_off], eax        ; vnni=0: AVX2 batched kernel
+    jmp     .tok_lp
+
+.chk_amx:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_amx]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_idle
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    test    eax, eax
+    setz    al
+    movzx   eax, al
+    mov     [rel g_amx_off], eax
     jmp     .tok_lp
 
 .chk_idle:
@@ -3203,6 +3253,7 @@ ban_avx_tsc:    db " (SSE2, ", 0
 ban_avx_tsc:    db " (AVX2+FMA, ", 0
 %endif
 ban_vnni:       db "AVX512-VNNI, ", 0
+ban_amx:        db "AMX-INT8, ", 0
 ban_tsc:        db "TSC ", 0
 ban_mhz_nl:     db " MHz)", 10, 0
 ban_smp:        db "  SMP   : ", 0
@@ -3231,9 +3282,9 @@ ban_qwen35:     db "Qwen3.5-2B", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
 %if MAX_CHAT_SESSIONS > 1
-msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens /more /clear /think /nothink /bench /vnni 0|1 /batch 0|1 /clock /turbo /halt /reboot /help", 10
+msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens /more /clear /think /nothink /bench /vnni 0|1 /amx 0|1 /batch 0|1 /clock /turbo /halt /reboot /help", 10
 %else
-msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /new, /think, /nothink, /bench, /vnni 0|1, /batch 0|1, /clock, /turbo, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /new, /think, /nothink, /bench, /vnni 0|1, /amx 0|1, /batch 0|1, /clock, /turbo, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
@@ -3312,11 +3363,17 @@ cmd_vnni0:      db "/vnni 0", 0
 cmd_vnni1:      db "/vnni 1", 0
 cmd_batch0:     db "/batch 0", 0
 cmd_batch1:     db "/batch 1", 0
+cmd_amx0:       db "/amx 0", 0
+cmd_amx1:       db "/amx 1", 0
 msg_knob_vnni:  db "[vnni=", 0
 msg_knob_batch: db " batch=", 0
+msg_knob_amx:   db " amx=", 0
+%if HAVE_AMX
+msg_knob_amx_bf16: db " amx-bf16=", 0
+%endif
 msg_knob_end:   db "]", 10, 0
 align 8
-knob_tab:       dq cmd_vnni0, cmd_vnni1, cmd_batch0, cmd_batch1, 0
+knob_tab:       dq cmd_vnni0, cmd_vnni1, cmd_batch0, cmd_batch1, cmd_amx0, cmd_amx1, 0
 cmd_new:        db "/new", 0
 cmd_reset:      db "/reset", 0
 %if MAX_CHAT_SESSIONS > 1
@@ -3353,6 +3410,7 @@ key_shutdown:     db "shutdown", 0
 key_x2apic:       db "x2apic", 0
 key_batch:        db "batch", 0
 key_vnni:         db "vnni", 0
+key_amx:          db "amx", 0
 key_idle:         db "idle", 0
 key_net:          db "net", 0
 key_ip:           db "ip", 0

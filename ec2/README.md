@@ -135,10 +135,12 @@ overlaps the next block's tile ops. Block dots are exact int32, so the result
 differs from the VNNI / AVX2 kernels only in fp32 summation order: logits are
 not bit-identical to them (greedy tokens and top-1 matched on all test
 prompts; `make test-amx` checks the kernel against a double reference).
-`--no-amx` (Linux), `amx=0` (kernel option) and `/amx 0|1` (REPL) fall back
-to VNNI. The bare-metal kernel enables the tile state in XCR0; Linux asks for
-it with `arch_prctl(ARCH_REQ_XCOMP_PERM)`.
+`--no-amx` (Linux), `amx=0` (kernel option) and `/amx 0` (REPL) fall back to
+the regular kernels; `/amx 1` re-enables AMX if supported. Build with
+`AMX=0` to omit both AMX kernels. The bare-metal kernel enables the tile
+state in XCR0; Linux asks for it with `arch_prctl(ARCH_REQ_XCOMP_PERM)`.
 
+The AMX measurements below are from `ec2-amx-frozen-2026-12-03`.
 `m7i-flex.large` (1 core, 2 vCPU, Xeon Platinum 8488C), Qwen3-0.6B Q8_0,
 prompts of exactly 128 / 512 / 2048 tokens, prefill tok/s, median of 3:
 
