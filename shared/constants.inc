@@ -306,6 +306,23 @@
 %define ATT_TB              32          ; batched attention: keys per block (16 KB of K)
 %define PREFILL_BATCH_MAX   128         ; max tokens per transformer_forward_batch
 %define AMX_MIN_N           16          ; fewer batch tokens: VNNI kernel (AMX tiles are 32 tokens)
+
+; AMX-BF16 batched attention (attn_amx_group, matmul.asm): a job is a pair of
+; query heads x ATTA_Q tokens (4 tiles of 2 heads x 8 tokens); head_dim 128.
+%define ATTA_Q              32
+%define ATTA_SCR            73728       ; per-thread scratch bytes (72 KB)
+; parameter block (rdi)
+%define ATTA_P_Q            0           ; q of token b0, head 2j (fp32)
+%define ATTA_P_QS           8           ; bytes between tokens' q
+%define ATTA_P_OUT          16          ; out of token b0, head 2j (fp32)
+%define ATTA_P_OS           24          ; bytes between tokens' out
+%define ATTA_P_K            32          ; K cache of the KV head, t = 0 (fp32, 512 B rows)
+%define ATTA_P_V            40          ; V cache of it
+%define ATTA_P_NQ           48          ; tokens (1 .. ATTA_Q)
+%define ATTA_P_POS          56          ; position of token b0 (keys 0 .. pos + b)
+%define ATTA_P_SCALE        64          ; f32 1 / sqrt(head_dim)
+%define ATTA_P_SCR          72          ; this thread's scratch
+%define ATTA_P_SIZE         80
 %define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
 ; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
 %define Q8B_XQ_STRIDE       (PREFILL_MAX_K + 64)

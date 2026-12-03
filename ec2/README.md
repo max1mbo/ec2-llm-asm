@@ -145,14 +145,44 @@ prompts of exactly 128 / 512 / 2048 tokens, prefill tok/s, median of 3:
 | Engine (2 threads) | 128 | 512 | 2048 |
 |---|---:|---:|---:|
 | asm-llm on Linux, VNNI (`--no-amx`) | 159 | 144 | 98 |
-| **asm-llm on Linux, AMX** | **511** | **385** | **174** |
+| asm-llm on Linux, AMX | 511 | 385 | 174 |
+| **asm-llm on Linux, AMX + AMX-BF16 attention** | **506** | **487** | **345** |
 | llama.cpp `llama-bench` (AMX), same instance type | 217 | 194 | 127 |
 | asm-llm OS (unikernel), AMX, server-side via the HTTP API (154 / 538 / 2078 tokens) | 405 | 307 | 150 |
 
 Qwen3-1.7B on Linux, 2 threads: 177 / 159 / 104 tok/s (VNNI 48 / 47 / 42,
 llama.cpp 83 / 82 / 65). The kernel alone: ~238 vs ~71 GMAC/s for VNNI on
-one core (`make test-amx`). At 2048 tokens attention (AVX2, fp32) is now the
-larger part of prefill. Decode is unchanged (memory-bound).
+one core (`make test-amx`). Decode is unchanged (memory-bound).
+
+### AMX-BF16 attention
+
+With AMX matmuls, attention (AVX2, fp32, bit-identical to the decode path)
+was about two thirds of a 2048-token prefill. On CPUs with AMX-BF16 and
+AVX512-BF16 batched attention runs `attn_amx_group`: flash attention over
+key blocks of 32 for a pair of query heads (one KV head) x 32 tokens, as 4
+tiles of 16 query rows. S^T = K . Q^T on tiles (K rows as they are, Q^T
+built once per job), so the online softmax is vertical (one lane per
+query); P . V on tiles with V in key pairs; O in fp32, rescaled only in the
+lanes whose max grew. The KV cache stays fp32 (decode is unchanged); each
+key block is converted to bf16 once per job. `--no-amx-attn` (Linux) keeps
+the AVX2 pass. `make test-attn-amx` checks the kernel against a double
+reference (max error ~0.4% of max |out|); end to end, top-1 and 16 greedy
+tokens match the AVX2 attention on all test prompts (logits differ by up to
+~1.4, like the AMX matmul).
+
+Same instance, same run (the 2048-token prompt is 2052 tokens), prefill
+tok/s with AMX matmuls, `--no-amx-attn` -> AMX attention:
+
+| | 128 | 512 | 2048 |
+|---|---:|---:|---:|
+| Qwen3-0.6B, 2 threads | 455 -> 506 | 327 -> 487 | 155 -> 345 |
+| Qwen3-0.6B, 1 thread | 335 -> 350 | 264 -> 346 | 134 -> 284 |
+| Qwen3-1.7B, 2 threads | 153 -> 164 | 140 -> 163 | 92 -> 141 |
+| Qwen3-1.7B, 1 thread | 108 -> 108 | 101 -> 110 | 73 -> 103 |
+
+The `--no-amx-attn` column is 5-10% below the AMX row of the table above
+(another day, same instance type: `m7i-flex` hosts vary). llama.cpp (AMX
+for the matmuls) is at 217 / 194 / 127.
 
 Same token counts on both sides (the OS prefills its chat template too:
 150 / 534 / 2074 new tokens), 2 threads, prefill in ms: Linux 333 / 1453 /

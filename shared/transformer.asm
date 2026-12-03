@@ -95,6 +95,7 @@ extern saxpy_f32_avx2
 extern tp_matmul_q8_0
 extern tp_run
 extern tp_n_threads
+extern g_attn_amx_fn
 %ifdef QWEN35
 %ifdef BARE_METAL
 extern tp_deltanet
@@ -2396,6 +2397,24 @@ transformer_forward_batch:
     mov     [rel fb_items], rcx
     cmp     qword [rel ga_pair], 0
     je      .att_items
+    ; AMX-BF16 flash attention: jobs of (head pair, ATTA_Q tokens)
+    cmp     qword [rel g_attn_amx_fn], 0
+    je      .att_blk
+    cmp     qword [rbx + CTX_HEAD_DIM], 128
+    jne     .att_blk
+    call    atta_scr
+    test    rax, rax
+    jz      .att_blk
+    mov     rax, [rsp + 136]
+    add     rax, ATTA_Q - 1
+    shr     rax, 5                      ; groups = ceil(B / ATTA_Q)
+    mov     [rel fb_groups], rax
+    lea     rdi, [rel fb_attn_amx]
+    mov     rsi, [rel fb_items]
+    imul    rsi, rax
+    call    tp_run
+    jmp     .att_done
+.att_blk:
     call    attn_scrq                   ; blocked pass: score rows per thread
     test    rax, rax
     jz      .att_items
@@ -2835,6 +2854,116 @@ attn_scrq:
     pop     rbx
 .none:
     xor     eax, eax
+    ret
+
+; uint64 atta_scr(void): attn_amx_group scratch, tp_n_threads x ATTA_SCR
+; bytes, allocated on first use; 0 if that fails (the AVX2 pass then).
+atta_scr:
+    mov     rax, [rel atta_buf]
+    test    rax, rax
+    jnz     .ret
+    cmp     dword [rel atta_failed], 0
+    jne     .none
+    sub     rsp, 8
+    mov     rdi, [rel tp_n_threads]
+    imul    rdi, rdi, ATTA_SCR
+%ifdef BARE_METAL
+    call    sys_mmap_anon
+%else
+    call    sys_mmap_anon_populate
+%endif
+    add     rsp, 8
+    test    rax, rax
+    js      .fail
+    mov     [rel atta_buf], rax
+.ret:
+    ret
+.fail:
+    mov     dword [rel atta_failed], 1
+.none:
+    xor     eax, eax
+    ret
+
+; fb_attn_amx(i0, i1, tid): items u = j * groups + g -> attn_amx_group for
+; head pair j and tokens g * ATTA_Q .. min(B, g * ATTA_Q + ATTA_Q) - 1
+fb_attn_amx:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, ATTA_P_SIZE            ; parameter block (5 pushes + 80: aligned)
+    lea     rbx, [rel g_ctx]
+    mov     r12, rdi
+    mov     r13, rsi
+    imul    rax, rdx, ATTA_SCR
+    add     rax, [rel atta_buf]
+    mov     [rsp + ATTA_P_SCR], rax
+    mov     rax, [rbx + CTX_Q_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    add     rax, [rbx + CTX_KV_DIM]
+    shl     rax, 2
+    mov     [rsp + ATTA_P_QS], rax
+    mov     rax, [rbx + CTX_Q_DIM]
+    shl     rax, 2
+    mov     [rsp + ATTA_P_OS], rax
+    mov     eax, [rel fb_packed]        ; att_scale bits
+    mov     [rsp + ATTA_P_SCALE], rax
+.lp:
+    cmp     r12, r13
+    jae     .done
+    mov     rax, r12
+    xor     edx, edx
+    div     qword [rel fb_groups]
+    mov     r14, rax                    ; j
+    mov     r15, rdx
+    shl     r15, 5                      ; b0 = g * ATTA_Q
+    mov     rax, [rel bb_n]
+    sub     rax, r15
+    mov     ecx, ATTA_Q
+    cmp     rax, rcx
+    cmova   rax, rcx
+    mov     [rsp + ATTA_P_NQ], rax
+    mov     rax, [rel fb_pos0]
+    add     rax, r15
+    mov     [rsp + ATTA_P_POS], rax
+    mov     rcx, r14
+    shl     rcx, 10                     ; head 2j * 512 bytes
+    mov     rax, r15
+    imul    rax, [rsp + ATTA_P_QS]
+    add     rax, [rbx + CTX_BB_QKV]
+    add     rax, rcx
+    mov     [rsp + ATTA_P_Q], rax
+    mov     rax, r15
+    imul    rax, [rsp + ATTA_P_OS]
+    add     rax, [rbx + CTX_BB_ATT]
+    add     rax, rcx
+    mov     [rsp + ATTA_P_OUT], rax
+    mov     rax, r14
+    add     rax, rax                    ; h = 2j
+    mov     rcx, [rel fb_packed]
+    shr     rcx, 32                     ; gqa_ratio
+    xor     edx, edx
+    div     rcx                         ; kv_h
+    imul    rax, [rbx + CTX_MAX_SEQ]
+    shl     rax, 9                      ; kv_h * max_seq * 128 * 4
+    add     rax, [rel fb_kv]
+    mov     rcx, [rbx + CTX_BUF_K_CACHE]
+    add     rcx, rax
+    mov     [rsp + ATTA_P_K], rcx
+    add     rax, [rbx + CTX_BUF_V_CACHE]
+    mov     [rsp + ATTA_P_V], rax
+    mov     rdi, rsp
+    call    [rel g_attn_amx_fn]
+    inc     r12
+    jmp     .lp
+.done:
+    add     rsp, ATTA_P_SIZE
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
     ret
 
 ; fb_attn_blk(i0, i1, tid): items u = j * groups + g -> attn_pair_block for
@@ -3889,6 +4018,8 @@ fb_w:       resq 1
 fb_qn:      resq 1
 fb_kn:      resq 1
 fb_kv:      resq 1
+atta_buf:   resq 1
+atta_failed: resd 1
 fb_packed:  resq 1
 fb_items:   resq 1
 fb_src:     resq 1

@@ -638,6 +638,11 @@ global g_amx
 global g_amx_off
 g_amx:         resd 1                   ; always 0: no AMX path here
 g_amx_off:     resd 1
+global g_atta_off
+g_atta_off:    resd 1
+global g_attn_amx_fn
+alignb 8
+g_attn_amx_fn: resq 1                   ; always 0
 alignb 64
 q8_xw:        resb Q8_MAX_K * 2
 alignb 64

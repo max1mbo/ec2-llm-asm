@@ -159,7 +159,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math test-vnni test-amx test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean os-disk os-run-uefi os-run-bios-disk
+.PHONY: test-attn-amx all inference test-math test-vnni test-amx test-q4 check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check pretok-check clean os-disk os-run-uefi os-run-bios-disk
 
 all: inference $(TEST) os train
 
@@ -182,6 +182,12 @@ test-amx: $(BUILD)/matmul.o
 	$(CC) -O2 -no-pie -o $(BUILD)/matmul_amx tests/kernels/matmul_amx.c $(BUILD)/matmul.o -lm
 	@for a in "64 1024 37" "70 2048 1" "64 1152 17" "32 1024 33" "1024 1024 128 28" "1024 3072 128 28" "256 12288 128"; do \
 		$(BUILD)/matmul_amx $$a || exit 1; done
+
+test-attn-amx: $(BUILD)/matmul.o
+	@test "$(VNNI)" != 0 -a "$(AMX)" != 0 -a "$(AVX1)" != 1 || { echo "test-attn-amx needs the AMX kernels (not VNNI=0 / AMX=0 / AVX1=1)" >&2; exit 2; }
+	$(CC) -O2 -no-pie -o $(BUILD)/attn_amx tests/kernels/attn_amx.c $(BUILD)/matmul.o -lm
+	@for a in "1 0" "8 0" "5 3" "32 0" "17 40" "32 31" "32 100" "9 1000" "32 2016"; do \
+		$(BUILD)/attn_amx $$a || exit 1; done
 
 $(BUILD):
 	mkdir -p $(BUILD)

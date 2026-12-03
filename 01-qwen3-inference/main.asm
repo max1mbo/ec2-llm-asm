@@ -40,6 +40,7 @@ extern transformer_prefill
 extern g_prefill_batch
 extern g_vnni_off
 extern g_amx_off
+extern g_atta_off
 
 ; CPUID.1:ECX bits the build needs; OSXSAVE(27) and AVX(28) in both builds
 %if AVX1
@@ -340,8 +341,17 @@ _start:
     lea     rsi, [rel flg_noamx]
     call    str_eq
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_noatta
     mov     dword [rel g_amx_off], 1
+    jmp     .arg_next
+
+.chk_noatta:
+    mov     rdi, r14
+    lea     rsi, [rel flg_noatta]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_help
+    mov     dword [rel g_atta_off], 1
     jmp     .arg_next
 
 .chk_help:
@@ -1095,6 +1105,7 @@ flg_pretok:     db "--pretok", 0
 flg_nobatch:    db "--no-batch", 0
 flg_novnni:     db "--no-vnni", 0
 flg_noamx:      db "--no-amx", 0
+flg_noatta:     db "--no-amx-attn", 0
 flg_h:          db "-h", 0
 flg_help:       db "--help", 0
 
@@ -1159,7 +1170,8 @@ msg_usage:
     db "  --pretok             Split the prompt like the Qwen tokenizer before BPE", 10
     db "  --no-batch           Prefill token by token (default: batches of 32)", 10
     db "  --no-vnni            Batched prefill without AVX512-VNNI (AVX2 kernel)", 10
-    db "  --no-amx             Batched prefill without AMX-INT8 (VNNI kernel)", 10, 0
+    db "  --no-amx             Batched prefill without AMX-INT8 (VNNI kernel)", 10
+    db "  --no-amx-attn        Batched attention without AMX-BF16 (AVX2 kernel)", 10, 0
 
 section .bss
 alignb 8
