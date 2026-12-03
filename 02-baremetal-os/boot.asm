@@ -429,6 +429,15 @@ enable_avx_fpu:
 %endif
 %if VNNI && AVX1 == 0
     push    rbx
+    xor     eax, eax                    ; max standard CPUID leaf
+    cpuid
+    cmp     eax, 0x0D                   ; leaves 7 and 0x0D present?
+    jb      .xcr_none                   ; old CPU: leaf 0x0D would alias leaf 0
+    mov     eax, 7
+    xor     ecx, ecx
+    cpuid
+    bt      ebx, 16                     ; CPUID.7.0:EBX[16] = AVX512F
+    jnc     .xcr_none                   ; no AVX-512: leave XCR0[7:5] clear
     mov     eax, 0x0D                   ; XSAVE leaf: supported XCR0 bits
     xor     ecx, ecx
     cpuid
@@ -436,7 +445,8 @@ enable_avx_fpu:
     and     ebx, 0xE0                   ; opmask | ZMM_Hi256 | Hi16_ZMM
     cmp     ebx, 0xE0
     je      .xcr_avx512
-    xor     ebx, ebx
+.xcr_none:
+    xor     ebx, ebx                    ; (every cpuid above clobbers EBX)
 .xcr_avx512:
     xor     ecx, ecx                    ; XCR0
     xgetbv

@@ -1403,6 +1403,10 @@ global matmul_detect_vnni
 matmul_detect_vnni:
     push    rbx
     xor     r8d, r8d
+    xor     eax, eax                    ; max standard CPUID leaf
+    cpuid
+    cmp     eax, 7                      ; leaf 7 present? (else CPUID aliases leaf 0)
+    jb      .dno
     mov     eax, 1
     cpuid
     bt      ecx, 27                     ; OSXSAVE

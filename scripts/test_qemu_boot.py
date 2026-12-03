@@ -38,7 +38,7 @@ DECODE_RE = re.compile(
 
 
 def build_cmd(a):
-    cpu = "host" if a.accel == "kvm" else "max"
+    cpu = a.cpu or ("host" if a.accel == "kvm" else "max")
     accel = ["-enable-kvm"] if a.accel == "kvm" else ["-accel", "tcg,thread=multi"]
     cmd = ["qemu-system-x86_64", *accel, "-cpu", cpu, "-m", a.ram, "-smp", str(a.smp)]
     if a.iso:
@@ -229,6 +229,8 @@ def main():
     ap.add_argument("--model", default="models/qwen3-0.6b-q8_0.asmbin")
     ap.add_argument("--iso", help="boot this GRUB ISO instead of -kernel/-initrd (banner mode only)")
     ap.add_argument("--accel", choices=["kvm", "tcg"], default="kvm")
+    ap.add_argument("--cpu", help="QEMU CPU model (default: host with kvm, max with tcg), e.g. "
+                    "Skylake-Client to boot without AVX-512")
     ap.add_argument("--ram", default="2G")
     ap.add_argument("--smp", type=int, default=4)
     ap.add_argument("--timeout", type=int, default=0, help="seconds (default: 120 kvm / 3600 tcg)")

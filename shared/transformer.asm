@@ -826,7 +826,11 @@ model_init:
 %if PREFILL_BATCHED
     ; Batched-prefill activation buffers (PREFILL_BATCH_MAX tokens), separate
     ; allocation; on failure CTX_BB_X stays 0 and prefill runs per token.
+    ; The score rows are lazy (attn_scr / attn_scrq): never a stale pointer
+    ; on any path (bare-metal sessions restore a saved g_ctx).
     mov     qword [rbx + CTX_BB_X], 0
+    mov     qword [rbx + CTX_BB_SCR], 0
+    mov     qword [rbx + CTX_BB_SCRQ], 0
     mov     rdi, [rbx + CTX_DIM]
     shl     rdi, 3                      ; 2 x dim x 4 (X, XB)
     mov     rax, [rbx + CTX_Q_DIM]
@@ -844,6 +848,7 @@ model_init:
     shl     rax, 2
     add     rdi, rax                    ; + 2 x (head_dim / 2) x 4
     imul    rdi, rdi, PREFILL_BATCH_MAX
+    mov     [rbx + CTX_BB_X_SIZE], rdi  ; remember the block size for model_free
     call    sys_mmap_anon
     test    rax, rax
     js      .bb_skip
@@ -881,6 +886,7 @@ model_init:
     mov     rdi, [rbx + CTX_MAX_SEQ]
     shl     rdi, 3
     imul    rdi, rdi, MAX_THREADS
+    mov     [rbx + CTX_BB_SCR_SIZE], rdi ; remember for model_free
 %ifdef BARE_METAL
     call    sys_mmap_anon
 %else
@@ -1465,6 +1471,31 @@ model_check:
 model_free:
     push    rbx
     lea     rbx, [rel g_ctx]
+%if PREFILL_BATCHED
+    ; Batched-prefill buffers (separate mmaps from the arena): BB_X is the
+    ; whole activation block, BB_SCR / BB_SCRQ the per-thread score rows.
+    mov     rdi, [rbx + CTX_BB_SCRQ]
+    test    rdi, rdi
+    jz      .no_scrq
+    mov     rsi, [rbx + CTX_BB_SCRQ_SIZE]
+    call    sys_munmap
+    mov     qword [rbx + CTX_BB_SCRQ], 0
+.no_scrq:
+    mov     rdi, [rbx + CTX_BB_SCR]
+    test    rdi, rdi
+    jz      .no_scr
+    mov     rsi, [rbx + CTX_BB_SCR_SIZE]
+    call    sys_munmap
+    mov     qword [rbx + CTX_BB_SCR], 0
+.no_scr:
+    mov     rdi, [rbx + CTX_BB_X]
+    test    rdi, rdi
+    jz      .no_bbx
+    mov     rsi, [rbx + CTX_BB_X_SIZE]
+    call    sys_munmap
+    mov     qword [rbx + CTX_BB_X], 0
+.no_bbx:
+%endif
     mov     rdi, [rbx + CTX_ARENA_BASE]
     test    rdi, rdi
     jz      .unmap_model
@@ -3076,11 +3107,8 @@ attn_scrq:
     shl     rdi, 3                      ; 2 rows x 4 B
     imul    rdi, rdi, ATT_Q
     imul    rdi, [rel tp_n_threads]
-%ifdef BARE_METAL
-    call    sys_mmap_anon
-%else
-    call    sys_mmap_anon_populate
-%endif
+    mov     [rbx + CTX_BB_SCRQ_SIZE], rdi ; remember for model_free
+    call    sys_mmap_anon               ; lazy: the kernel faults rows on write
     test    rax, rax
     js      .fail
     mov     [rbx + CTX_BB_SCRQ], rax

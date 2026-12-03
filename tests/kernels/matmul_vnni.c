@@ -27,6 +27,7 @@ extern float q8b_xs[];
 extern uint64_t q8b_n, q8b_out_stride;
 
 #define MAX_K 16384                     // PREFILL_MAX_K (= MODEL_MAX_K)
+#define MAX_N 128                      // PREFILL_BATCH_MAX (Q8B_MAX_N)
 #define XQ_STRIDE (MAX_K + 64)         // Q8B_XQ_STRIDE
 #define XS_STRIDE ((MAX_K / 32) * 4 + 64) // Q8B_XS_STRIDE
 
@@ -52,7 +53,7 @@ static double run(kern_t k, const uint8_t *W, size_t mat, int L, float *o, int M
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: %s M K N [L]\n", argv[0]); return 2; }
     int M = atoi(argv[1]), K = atoi(argv[2]), N = atoi(argv[3]), L = argc > 4 ? atoi(argv[4]) : 1;
-    if (K % 128 || K > MAX_K || N < 1 || N > 32) { fprintf(stderr, "need K %% 128 == 0, K <= 16384, 1 <= N <= 32\n"); return 2; }
+    if (K % 128 || K > MAX_K || N < 1 || N > MAX_N) { fprintf(stderr, "need K %% 128 == 0, K <= 16384, 1 <= N <= 128\n"); return 2; }
     size_t rs = K + K / 16, mat = (size_t)M * rs;
     uint8_t *W = aligned_alloc(64, (mat * L + 63) & ~(size_t)63);
     srand(1);
