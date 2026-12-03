@@ -882,22 +882,10 @@ model_init:
     imul    rcx, rcx, PREFILL_BATCH_MAX
     add     rax, rcx
     mov     [rbx + CTX_BB_SIN], rax
-    ; Attention score rows of each thread: MAX_THREADS x 2 x max_seq x 4
-    mov     rdi, [rbx + CTX_MAX_SEQ]
-    shl     rdi, 3
-    imul    rdi, rdi, MAX_THREADS
-    mov     [rbx + CTX_BB_SCR_SIZE], rdi ; remember for model_free
-%ifdef BARE_METAL
-    call    sys_mmap_anon
-%else
-    call    sys_mmap_anon_populate
-%endif
-    test    rax, rax
-    js      .bb_noscr
-    mov     [rbx + CTX_BB_SCR], rax
-    jmp     .bb_skip
-.bb_noscr:
-    mov     qword [rbx + CTX_BB_X], 0   ; no batched prefill
+    ; The per-thread fb_attn score rows (CTX_BB_SCR) are allocated lazily by
+    ; attn_scr on the first batched prefill, once tp_n_threads is known: on
+    ; Linux model_init runs before tp_init, so the thread count is not final
+    ; here, and sizing by MAX_THREADS (64) wasted ~20 MiB per session.
 .bb_skip:
 %endif
 
@@ -2443,6 +2431,12 @@ transformer_prefill:
     jne     .per_token
     cmp     dword [rbx + CTX_Q4_EMBED], 0   ; Q4_0 embedding / LM head
     jne     .per_token
+    ; The per-thread fb_attn score rows must exist before the batched path
+    ; (lazy: tp_n_threads is final only now); without them this prompt
+    ; prefills per token.
+    call    attn_scr
+    cmp     qword [rbx + CTX_BB_SCR], 0
+    je      .per_token
 
 .chunk_lp:
     test    r13, r13
@@ -3089,6 +3083,35 @@ fb_qk:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; void attn_scr(void): the per-thread fb_attn score rows of g_ctx, tp_n_threads
+; x 2 x max_seq floats, allocated on first use (the thread count is final only
+; after tp_init / smp_init, which on Linux runs after model_init). Leaves
+; CTX_BB_SCR 0 if the pool has not started or the mmap fails: the caller
+; (transformer_prefill, main thread) then prefills that prompt per token, and
+; the next prompt tries again. No global state: every context (bare-metal
+; CHAT_SESSIONS) owns its pointer.
+attn_scr:
+    lea     rcx, [rel g_ctx]
+    cmp     qword [rcx + CTX_BB_SCR], 0
+    jne     .ret
+    mov     rax, [rel tp_n_threads]
+    test    rax, rax
+    jz      .ret                        ; pool not started: no rows sized yet
+    push    rbx
+    mov     rbx, rcx
+    mov     rdi, [rbx + CTX_MAX_SEQ]
+    shl     rdi, 3                      ; 2 rows x 4 B
+    imul    rdi, rax
+    mov     [rbx + CTX_BB_SCR_SIZE], rdi
+    call    sys_mmap_anon               ; lazy: faulted on first write
+    test    rax, rax
+    js      .fail
+    mov     [rbx + CTX_BB_SCR], rax
+.fail:
+    pop     rbx
+.ret:
     ret
 
 ; uint64 attn_scrq(void): the blocked-attention score rows, tp_n_threads x
