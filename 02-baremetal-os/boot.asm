@@ -29,6 +29,8 @@ extern serial_putc
 extern console_write_cstr
 extern g_vga_base
 extern write_hex64_raw
+extern g_apic_x2
+extern g_smp_apic_base
 
 global _start
 global enable_avx_fpu
@@ -36,6 +38,8 @@ global idt_load
 global gdt64_ptr
 global idt64_ptr
 global pml4_table
+global pdpt_table
+global pd_tables
 global g_mb_magic
 global g_mb_info
 global g_boot_tsc
@@ -46,10 +50,17 @@ global g_uefi_model_size
 global g_uefi_rsdp
 global msr_rd_safe
 global msr_wr_safe
+global g_rsdp_ptr
+global g_boot_proto
 
 ; ============================================================================
 ; Multiboot 1 Header (must reside in first 8192 bytes of ELF file)
+; + Multiboot 2 Header (first 32 KiB, 8-byte aligned). GRUB `multiboot2`
+; passes the ACPI RSDP as a tag, which is the only way to find ACPI tables
+; under UEFI (e.g. EC2 Nitro in uefi boot mode). QEMU -kernel uses MB1.
 ; ============================================================================
+%define MB2_HDR_LEN 24
+%define MB1_MMAP_MAX 128                ; synthesized mmap capacity
 section .multiboot align=8
     dd MB_HEADER_MAGIC
     dd MB_HEADER_FLAGS
@@ -66,6 +77,21 @@ uefi_kernel_header:
     dq uefi_entry64
     dd UEFI_HANDOFF_VERSION
     dd 0
+
+mb2_header:                             ; MB2 header must be 8-byte aligned
+%if (mb2_header - $$) % 8
+%error "Multiboot 2 header is not 8-byte aligned"
+%endif
+    dd MB2_HEADER_MAGIC
+    dd 0                                ; architecture: i386 protected mode
+    dd MB2_HDR_LEN
+    dd 0x100000000 - (MB2_HEADER_MAGIC + 0 + MB2_HDR_LEN)
+    dw 0, 0                             ; end tag: type 0, flags 0
+    dd 8                                ;          size 8
+mb2_header_end:
+%if (mb2_header_end - mb2_header) != MB2_HDR_LEN
+%error "Multiboot 2 header length mismatch"
+%endif
 
 ; ============================================================================
 ; 32-bit Protected Mode Bootstrap
@@ -222,6 +248,9 @@ long_mode_start:
     call    enable_avx_fpu
 .skip_avx:
 
+    ; Normalize Multiboot 2 boot info into the Multiboot 1 layout used below
+    call    mb2_to_mb1
+
     ; Enter bare-metal OS kernel
     call    kernel_main
 
@@ -349,6 +378,153 @@ build_identity_map64:
     ret
 
 ; ----------------------------------------------------------------------------
+; void mb2_to_mb1(void)
+; If booted via Multiboot 2, walks the MB2 tag list and synthesizes an MB1
+; info struct (cmdline, first module, basic meminfo, mmap) in .bss, so the
+; rest of the kernel stays MB1-only. Copies the ACPI RSDP from tag 15 (v2)
+; or tag 14 (v1) into g_rsdp_copy and sets g_rsdp_ptr.
+; ----------------------------------------------------------------------------
+mb2_to_mb1:
+    mov     dword [rel g_boot_proto], 1
+    cmp     dword [rel g_mb_magic], MB2_BOOTLOADER_MAGIC
+    jne     .ret
+    mov     dword [rel g_boot_proto], 2
+    push    rbx
+    push    r12
+
+    mov     esi, [rel g_mb_info]        ; rsi = MB2 info (phys, < 4 GiB)
+    lea     rdi, [rel mb1_synth]
+    mov     ebx, [rsi]                  ; total_size
+    lea     r8, [rsi + rbx]             ; end of tag list
+    add     rsi, 8                      ; first tag
+    xor     r12d, r12d                  ; 1 once an ACPI v2 RSDP was taken
+
+.tag:
+    lea     rax, [rsi + 8]
+    cmp     rax, r8
+    ja      .done
+    mov     eax, [rsi + 0]              ; type
+    mov     r9d, [rsi + 4]              ; size (excl. padding)
+    cmp     eax, MB2_TAG_END
+    je      .done
+    cmp     r9d, 8
+    jb      .done
+    cmp     eax, MB2_TAG_CMDLINE
+    je      .t_cmdline
+    cmp     eax, MB2_TAG_MODULE
+    je      .t_module
+    cmp     eax, MB2_TAG_BASIC_MEM
+    je      .t_mem
+    cmp     eax, MB2_TAG_MMAP
+    je      .t_mmap
+    cmp     eax, MB2_TAG_ACPI_NEW
+    je      .t_acpi_new
+    cmp     eax, MB2_TAG_ACPI_OLD
+    je      .t_acpi_old
+.next:
+    add     r9d, 7
+    and     r9d, ~7
+    add     rsi, r9
+    jmp     .tag
+
+.t_cmdline:
+    lea     rax, [rsi + 8]
+    mov     [rdi + MBI_CMDLINE], eax
+    or      dword [rdi + MBI_FLAGS], 0x04
+    jmp     .next
+
+.t_module:
+    cmp     dword [rdi + MBI_MODS_COUNT], 0
+    jne     .next                       ; only the first module (the .asmbin)
+    lea     rdx, [rel mb1_mod]
+    mov     eax, [rsi + 8]
+    mov     [rdx + MB_MOD_START], eax
+    mov     eax, [rsi + 12]
+    mov     [rdx + MB_MOD_END], eax
+    lea     rax, [rsi + 16]
+    mov     [rdx + MB_MOD_STRING], eax
+    mov     dword [rdi + MBI_MODS_COUNT], 1
+    mov     [rdi + MBI_MODS_ADDR], edx
+    or      dword [rdi + MBI_FLAGS], 0x08
+    jmp     .next
+
+.t_mem:
+    mov     eax, [rsi + 8]
+    mov     [rdi + MBI_MEM_LOWER], eax
+    mov     eax, [rsi + 12]
+    mov     [rdi + MBI_MEM_UPPER], eax
+    or      dword [rdi + MBI_FLAGS], 0x01
+    jmp     .next
+
+.t_mmap:
+    ; MB2: {u32 entry_size, u32 version, entries {u64 base, u64 len, u32 type, u32 rsvd}}
+    ; MB1: entries {u32 size=20, u64 base, u64 len, u32 type}
+    mov     r10d, [rsi + 8]             ; entry_size
+    cmp     r10d, 20
+    jb      .next
+    lea     r11, [rsi + 16]             ; src entry
+    lea     rcx, [rsi + r9]             ; src end
+    lea     rdx, [rel mb1_mmap]         ; dst entry
+    lea     rbx, [rdx + MB1_MMAP_MAX * 24]
+.mm_lp:
+    lea     rax, [r11 + 20]
+    cmp     rax, rcx
+    ja      .mm_done
+    cmp     rdx, rbx
+    jae     .mm_done
+    mov     dword [rdx + 0], 20
+    mov     rax, [r11 + 0]
+    mov     [rdx + 4], rax
+    mov     rax, [r11 + 8]
+    mov     [rdx + 12], rax
+    mov     eax, [r11 + 16]
+    mov     [rdx + 20], eax
+    add     rdx, 24
+    add     r11, r10
+    jmp     .mm_lp
+.mm_done:
+    lea     rax, [rel mb1_mmap]
+    mov     [rdi + MBI_MMAP_ADDR], eax
+    sub     rdx, rax
+    mov     [rdi + MBI_MMAP_LENGTH], edx
+    or      dword [rdi + MBI_FLAGS], 0x40
+    jmp     .next
+
+.t_acpi_new:
+    mov     r12d, 1
+    jmp     .copy_rsdp
+.t_acpi_old:
+    test    r12d, r12d
+    jnz     .next                       ; v2 RSDP already taken
+.copy_rsdp:
+    ; Copy up to 36 bytes of the RSDP (v1 = 20 B, v2 = 36 B)
+    mov     ecx, r9d
+    sub     ecx, 8
+    cmp     ecx, 36
+    jbe     .cp_len
+    mov     ecx, 36
+.cp_len:
+    push    rsi
+    push    rdi
+    add     rsi, 8
+    lea     rdi, [rel g_rsdp_copy]
+    rep     movsb
+    pop     rdi
+    pop     rsi
+    lea     rax, [rel g_rsdp_copy]
+    mov     [rel g_rsdp_ptr], rax
+    jmp     .next
+
+.done:
+    mov     dword [rel g_mb_magic], MB_BOOTLOADER_MAGIC
+    lea     rax, [rel mb1_synth]
+    mov     [rel g_mb_info], eax
+    pop     r12
+    pop     rbx
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
 ; uint32 check_cpu_features(void) -> eax = 1 if XSAVE+AVX+FMA+F16C+AVX2 supported
 ;                                     (AVX1=1: XSAVE+AVX+SSSE3+SSE4.1)
 ; ----------------------------------------------------------------------------
@@ -467,16 +643,27 @@ enable_avx_fpu:
     ret
 
 ; ----------------------------------------------------------------------------
-; Minimal 64-bit Exception IDT (vectors 0..31) for clean fault diagnostics
+; 64-bit IDT: exceptions 0..31 report and halt; vectors 32..254 (LAPIC
+; timer, wake IPI, NIC MSI-X) only send EOI - they exist to end a `hlt` -
+; and 255 (spurious) returns without EOI. Interrupts are enabled only around
+; `sti; hlt` (cpu_idle, the idle AP workers), everything else runs with IF=0.
 ; ----------------------------------------------------------------------------
 idt_setup_and_load:
     lea     rdi, [rel idt64]
     lea     rsi, [rel isr_stub_table]
     xor     ecx, ecx
 .fill:
-    cmp     ecx, 32
+    cmp     ecx, 256
     jae     .load
-    mov     rax, [rsi + rcx*8]          ; handler address
+    lea     rax, [rel isr_irq]
+    cmp     ecx, 255
+    jne     .not_spur
+    lea     rax, [rel isr_spurious]
+.not_spur:
+    cmp     ecx, 32
+    jae     .set
+    mov     rax, [rsi + rcx*8]          ; exception handler address
+.set:
     mov     [rdi + 0], ax               ; offset 15..0
     mov     word [rdi + 2], 0x08        ; 64-bit code selector
     mov     byte [rdi + 4], 0           ; IST = 0
@@ -526,6 +713,34 @@ isr_common:
     cli
     hlt
     jmp     .hang
+
+; External interrupt (vectors 32..254): EOI to this CPU's Local APIC, return.
+; Only taken inside `sti; hlt`, so the interrupted code is a halted loop.
+isr_irq:
+    push    rax
+    push    rcx
+    push    rdx
+    cmp     dword [rel g_apic_x2], 0
+    jne     .x2
+    mov     rax, [rel g_smp_apic_base]
+    test    rax, rax
+    jz      .out
+    mov     dword [rax + 0xB0], 0       ; xAPIC EOI
+    jmp     .out
+.x2:
+    mov     ecx, 0x80B                  ; IA32_X2APIC_EOI
+    xor     eax, eax
+    xor     edx, edx
+    wrmsr
+.out:
+    pop     rdx
+    pop     rcx
+    pop     rax
+    iretq
+
+; Spurious interrupt (vector 255): no EOI
+isr_spurious:
+    iretq
 
 %macro ISR_NOERR 1
 isr_stub_%1:
@@ -672,7 +887,7 @@ gdt64_ptr:
 
 align 8
 idt64_ptr:
-    dw 32 * 16 - 1
+    dw 256 * 16 - 1
     dq idt64
 
 align 8
@@ -701,7 +916,7 @@ pdpt_table:     resb 4096
 pd_tables:      resb 16 * 4096           ; 16 x 512 x 2 MiB = 16 GiB identity map
 
 alignb 16
-idt64:          resb 32 * 16
+idt64:          resb 256 * 16
 
 alignb 16
 bsp_stack:      resb BSP_STACK_SIZE
@@ -721,3 +936,12 @@ alignb 4
 g_msr_probe:    resd 1
 g_msr_ok:       resd 1
 g_msr_lock:     resd 1
+
+g_boot_proto:   resd 1                  ; 1 = Multiboot 1, 2 = Multiboot 2
+g_rsdp_ptr:     resq 1                  ; RSDP from bootloader (0 = scan BIOS)
+
+alignb 8
+mb1_synth:      resb 128                ; synthesized Multiboot 1 info struct
+mb1_mod:        resb 16                 ; synthesized module entry
+mb1_mmap:       resb MB1_MMAP_MAX * 24  ; synthesized MB1 mmap entries
+g_rsdp_copy:    resb 40

@@ -44,6 +44,22 @@
 %define MB_MOD_END          4
 %define MB_MOD_STRING       8
 
+; --- Multiboot 2 ---
+%define MB2_HEADER_MAGIC    0xE85250D6
+%define MB2_BOOTLOADER_MAGIC 0x36D76289
+%define MB2_TAG_END         0
+%define MB2_TAG_CMDLINE     1
+%define MB2_TAG_MODULE      3
+%define MB2_TAG_BASIC_MEM   4
+%define MB2_TAG_MMAP        6
+%define MB2_TAG_ACPI_OLD    14
+%define MB2_TAG_ACPI_NEW    15
+
+; --- ACPI RSDP source (g_acpi_src) ---
+%define ACPI_SRC_NONE       0
+%define ACPI_SRC_BIOS       1               ; EBDA / 0xE0000 scan
+%define ACPI_SRC_BOOTLOADER 2               ; Multiboot 2 ACPI tag
+
 ; --- Serial COM1 (0x3F8, 115200 8N1) ---
 %define COM1_PORT           0x3F8
 %define COM1_IER            0x3F9
@@ -92,6 +108,13 @@
 %define PIT_PORT_B          0x61
 %define PIT_FREQ_HZ         1193182
 
+; --- TSC frequency source (g_tsc_src) ---
+%define TSC_SRC_DEFAULT     0               ; assumed 2.0 GHz (inaccurate)
+%define TSC_SRC_HVLEAF      1               ; CPUID 0x40000010
+%define TSC_SRC_KVMCLOCK    2               ; KVM pvclock MSR
+%define TSC_SRC_CPUID15     3               ; CPUID 0x15 crystal ratio
+%define TSC_SRC_PIT         4               ; i8254 channel 2 calibration
+
 ; --- Local APIC MMIO ---
 %define APIC_DEFAULT_BASE   0xFEE00000
 %define APIC_REG_ID         0x020
@@ -99,6 +122,22 @@
 %define APIC_REG_ESR        0x280
 %define APIC_REG_ICR_LO     0x300
 %define APIC_REG_ICR_HI     0x310
+%define APIC_REG_EOI        0x0B0
+%define APIC_REG_LVT_TIMER  0x320
+%define APIC_REG_TIMER_INIT 0x380
+%define APIC_REG_TIMER_CUR  0x390
+%define APIC_REG_TIMER_DIV  0x3E0
+
+; Interrupt vectors (only taken inside `sti; hlt`, see cpu_idle)
+%define IRQ_VEC_NET         0x40            ; ENA RX completion queue (MSI-X)
+%define IRQ_VEC_TIMER       0xEF            ; LAPIC one-shot timer (idle timeout)
+%define IRQ_VEC_WAKE        0xF0            ; IPI: new pool job for sleeping APs
+
+; Idle: an AP worker spins this long for the next job before it halts; the
+; BSP's idle wait ends after IDLE_IRQ_US with NIC interrupts, else IDLE_POLL_US
+%define TP_SPIN_US          2000
+%define IDLE_IRQ_US         10000
+%define IDLE_POLL_US        1000
 
 ; --- SMP AP Trampoline physical addresses (low memory < 1 MiB) ---
 %define TRAMP_BASE          0x00008000

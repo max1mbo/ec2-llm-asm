@@ -107,6 +107,12 @@ extern g_kv_pool_blocks
 extern g_kv_free_blocks
 extern g_vnni_off
 extern g_vnni
+extern matmul_detect_vnni
+extern net_init
+extern net_poll
+extern g_net_mode
+extern g_net_ip
+extern g_net_port
 extern tok_build_chat_prompt
 extern tok_write_stdout
 extern argmax_f32
@@ -135,6 +141,24 @@ extern write_hex64_raw
 section .text
 
 global kernel_main
+global model_name
+global pick_next_token
+global opt_think
+global opt_temp
+extern http_serve
+extern nvme_load_model
+extern imds_userdata
+extern net_listen
+
+extern g_boot_proto
+extern g_acpi_src
+extern g_apic_x2
+extern g_opt_x2apic
+extern g_idle_off
+extern cpu_idle
+extern g_tsc_src
+extern hv_sig
+extern g_smp_online_cpus
 
 ; ============================================================================
 ; void kernel_main(void)
@@ -213,6 +237,31 @@ kernel_main:
     call    parse_cmdline
 .no_cmdline:
 
+    ; Network first (any net= mode): DHCP when there is no ip=, then with
+    ; userdata=1 the EC2 user-data, parsed like the cmdline - before the model
+    ; is loaded, so ctx= / threads= from user-data still apply.
+    cmp     dword [rel g_net_mode], 0
+    je      .net_early_done
+    call    net_init
+    test    eax, eax
+    jnz     .err_net
+    cmp     dword [rel opt_userdata], 0
+    je      .net_early_done
+    call    apply_userdata
+.net_early_done:
+
+    ; net=echo: model-free TCP echo server (no SMP, no model module needed)
+    cmp     dword [rel g_net_mode], 1
+    jne     .not_echo
+    mov     edi, 1
+    lea     rsi, [rel msg_echo_ready]
+    call    write_cstr
+.echo_lp:
+    call    net_poll
+    call    cpu_idle
+    jmp     .echo_lp
+.not_echo:
+
     ; Locate .asmbin: UEFI handoff (full 64-bit base/size, may be > 4 GiB)
     ; or the Multiboot 1 module (32-bit mod_start/mod_end, legacy fallback)
     cmp     dword [rel g_boot_path], BOOT_PATH_UEFI
@@ -220,7 +269,7 @@ kernel_main:
     mov     r13, [rel g_uefi_model_base] ; r13 = model base
     mov     r14, [rel g_uefi_model_size]
     test    r14, r14
-    jz      .err_no_module
+    jz      .try_nvme
     add     r14, r13                    ; r14 = model end
     jc      .err_no_module
     jmp     .have_module
@@ -229,10 +278,10 @@ kernel_main:
     ; Locate .asmbin Multiboot module (flags bit 3 = 0x08, mods_count >= 1)
     mov     eax, [r12 + MBI_FLAGS]
     test    eax, 0x08
-    jz      .err_no_module
+    jz      .try_nvme
     mov     eax, [r12 + MBI_MODS_COUNT]
     test    eax, eax
-    jz      .err_no_module
+    jz      .try_nvme
 
     mov     eax, [r12 + MBI_MODS_ADDR]  ; ptr to first mb_module_t
     mov     r13d, [rax + MB_MOD_START]  ; r13 = mod_start
@@ -257,6 +306,27 @@ kernel_main:
     call    mem_init
     test    rax, rax
     js      .err_oom
+    jmp     .mem_ready
+
+    ; No model from the boot loader: read it from an NVMe namespace that holds
+    ; the .asmbin as a plain binary (nvme.asm; on EC2 a second EBS volume).
+.try_nvme:
+    mov     rdi, r12
+    xor     esi, esi
+    xor     edx, edx
+    call    mem_init
+    test    rax, rax
+    js      .err_oom
+    call    nvme_load_model
+    test    rax, rax
+    jz      .err_no_module
+    mov     r13, rax                    ; model base
+    lea     r14, [rax + rdx]            ; model end
+    mov     [rel g_mod_start], r13
+    mov     [rel g_mod_end], r14
+    mov     [rel g_mod_size], rdx
+    mov     r15, rdx                    ; model size (model_init)
+.mem_ready:
 
     ; High-memory diagnostics: UEFI boots only (the path that places the model
     ; and heap above 4 GiB). Multiboot boots go straight on to SMP + model.
@@ -341,6 +411,9 @@ kernel_main:
     call    cpu_pm_init                 ; probe turbo/HWP/APERF
     call    cpu_pm_enable               ; default: performance policy. /turbo off still works.
 
+    ; Platform diagnostics line (visible via EC2 get-console-output)
+    call    print_hw_diag
+
     ; 5. Bind Qwen3 model zero-copy & allocate KV-cache / scratch arena
     mov     rdi, r13                    ; mod_start
     mov     rsi, r15                    ; mod_size
@@ -367,6 +440,21 @@ kernel_main:
 
     ; 6. Print colored Bare-Metal OS Boot Banner (80-column clean)
     call    print_boot_banner
+
+    ; net=chat: the REPL also listens on TCP (failure is not fatal)
+    cmp     dword [rel g_net_mode], 2
+    jne     .no_net_chat
+    call    net_init
+.no_net_chat:
+
+    ; net=http: an OpenAI-compatible API instead of the REPL (http.asm)
+    cmp     dword [rel g_net_mode], 3
+    jne     .no_http
+    call    net_init
+    test    eax, eax
+    jnz     .err_net
+    jmp     http_serve
+.no_http:
 
     ; 7. Batch mode (if prompt= was supplied via kernel cmdline)
     cmp     dword [rel opt_has_prompt], 0
@@ -585,7 +673,7 @@ kernel_main:
     lea     rsi, [rel cmd_turbo]
     call    cmd_eq_or_args
     test    eax, eax
-    jz      .chk_help
+    jz      .chk_knobs
     mov     dil, VGA_ATTR_CYAN
     call    vga_set_color
     test    rdx, rdx
@@ -621,6 +709,56 @@ kernel_main:
     jmp     .repl_loop
 .turbo_status:
     call    cpu_pm_print_clock
+    jmp     .repl_loop
+
+.chk_knobs:
+    ; A/B knobs: /vnni 0|1, /batch 0|1 (same host, no reboot)
+    xor     ebx, ebx
+.knob_lp:
+    lea     rax, [rel knob_tab]
+    mov     rsi, [rax + rbx*8]
+    test    rsi, rsi
+    jz      .chk_help
+    mov     rdi, r12
+    call    str_eq
+    test    eax, eax
+    jnz     .knob_hit
+    inc     ebx
+    jmp     .knob_lp
+.knob_hit:
+    cmp     ebx, 2
+    jae     .knob_batch
+    mov     eax, ebx
+    xor     eax, 1
+    mov     [rel g_vnni_off], eax        ; entries 0, 1 = /vnni 0, /vnni 1
+    call    matmul_detect_vnni
+    jmp     .knob_show
+.knob_batch:
+    mov     eax, 1                      ; /batch 0: per token
+    cmp     ebx, 2
+    je      .knob_bset
+    mov     eax, PREFILL_BATCH_MAX
+.knob_bset:
+    mov     [rel g_prefill_batch], eax
+.knob_show:
+    mov     edi, 1
+    lea     rsi, [rel msg_knob_vnni]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_vnni]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_knob_batch]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_prefill_batch]
+    mov     eax, PREFILL_BATCH_MAX
+    test    esi, esi
+    cmovz   esi, eax                    ; 0 = default
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_knob_end]
+    call    write_cstr
     jmp     .repl_loop
 
 .chk_help:
@@ -878,6 +1016,9 @@ kernel_main:
 .err_no_module:
     lea     rdi, [rel msg_err_mod]
     jmp     .fatal
+.err_net:
+    lea     rdi, [rel msg_err_net]
+    jmp     .fatal
 .err_bad_magic:
     lea     rdi, [rel msg_err_magic]
     jmp     .fatal
@@ -897,8 +1038,16 @@ kernel_main:
     call    vga_set_color
     pop     rdi
     call    console_write_cstr
+    ; Power off only when asked (shutdown=1, used by local tests); otherwise
+    ; halt so the console log stays readable (EC2 get-console-output).
+    cmp     dword [rel opt_shutdown], 0
+    je      .fatal_halt
     call    tp_shutdown
     call    qemu_shutdown
+.fatal_halt:
+    cli
+    hlt
+    jmp     .fatal_halt
 
 ; ============================================================================
 ; void close_trunc_turn(void)
@@ -2207,17 +2356,28 @@ print_boot_banner:
 ; (tied embeddings, QK-Norm, SwiGLU) and rounded to tenths of a billion.
 ; ----------------------------------------------------------------------------
 print_model_name:
+    sub     rsp, 40                     ; name buffer, 16-byte aligned
+    mov     rdi, rsp
+    call    model_name
+    mov     edi, 1
+    mov     rsi, rsp
+    call    write_cstr
+    add     rsp, 40
+    ret
+
+; void model_name(char *buf rdi): the same name as a C string (<= 24 bytes);
+; also the model id of the HTTP API (http.asm).
+model_name:
     push    rbx
     push    r12
-    sub     rsp, 8                      ; 16-byte align + 3-byte print buf
-
+    push    r13
+    mov     r13, rdi                    ; output cursor
     lea     rbx, [rel g_ctx]
 %ifdef QWEN35
     cmp     qword [rbx + CTX_TPL_THINK_NL], 0
     je      .not_q35
-    mov     edi, 1
     lea     rsi, [rel ban_qwen35]
-    call    write_cstr
+    call    .put
     jmp     .done_name
 .not_q35:
 %endif
@@ -2260,40 +2420,57 @@ print_model_name:
     div     rcx
     mov     r12, rax                    ; tenths
 
-    mov     edi, 1
     lea     rsi, [rel ban_qwen3]
-    call    write_cstr
+    call    .put
 
     mov     rax, r12
     xor     edx, edx
     mov     ecx, 10
     div     ecx                         ; rax = integer B, edx = tenths digit
     mov     r12d, edx
-
-    mov     edi, 1
-    mov     rsi, rax
-    call    write_u64
+    ; integer part (no leading zeros; at most 3 digits for these models)
+    xor     ecx, ecx
+    mov     r8d, 10
+.digits:
+    xor     edx, edx
+    div     r8
+    add     dl, '0'
+    push    rdx
+    inc     ecx
+    test    rax, rax
+    jnz     .digits
+.pop_digit:
+    pop     rax
+    mov     [r13], al
+    inc     r13
+    dec     ecx
+    jnz     .pop_digit
 
     test    r12d, r12d
     jz      .unit
-    mov     byte [rsp], '.'
-    mov     eax, r12d
-    add     al, '0'
-    mov     [rsp + 1], al
-    mov     byte [rsp + 2], 0
-    mov     edi, 1
-    mov     rsi, rsp
-    call    write_cstr
+    mov     byte [r13], '.'
+    lea     eax, [r12d + '0']
+    mov     [r13 + 1], al
+    add     r13, 2
 .unit:
-    mov     byte [rsp], 'B'
-    mov     byte [rsp + 1], 0
-    mov     edi, 1
-    mov     rsi, rsp
-    call    write_cstr
+    mov     byte [r13], 'B'
+    inc     r13
 .done_name:
-    add     rsp, 8
+    mov     byte [r13], 0
+    pop     r13
     pop     r12
     pop     rbx
+    ret
+; copy the C string rsi to the cursor r13 (without the NUL)
+.put:
+    mov     al, [rsi]
+    test    al, al
+    jz      .put_ret
+    mov     [r13], al
+    inc     rsi
+    inc     r13
+    jmp     .put
+.put_ret:
     ret
 
 ; ============================================================================
@@ -2385,6 +2562,62 @@ read_cpu_brand:
 ;   selftest=0|1 (UEFI boots: RAM / heap tests above 4 GiB)
 %endif
 ; ============================================================================
+; ----------------------------------------------------------------------------
+; apply_userdata: EC2 user-data (imds.asm) parsed as more cmdline options.
+; Whitespace (CR/LF/TAB) becomes spaces; ip= there is ignored (the address
+; is already in use); port= takes effect (net_listen).
+; ----------------------------------------------------------------------------
+apply_userdata:
+    push    rbx
+    push    r12
+    sub     rsp, 8
+    lea     rdi, [rel g_cmdline_buf]
+    mov     esi, CMDLINE_BUF_SIZE
+    call    imds_userdata
+    test    rax, rax
+    js      .no_imds
+    jz      .empty
+    lea     rbx, [rel g_cmdline_buf]
+    xor     ecx, ecx
+.ws:
+    mov     al, [rbx + rcx]
+    test    al, al
+    jz      .ws_done
+    cmp     al, ' '
+    jae     .ws_next
+    mov     byte [rbx + rcx], ' '
+.ws_next:
+    inc     ecx
+    jmp     .ws
+.ws_done:
+    mov     edi, 1
+    lea     rsi, [rel msg_ud]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel g_cmdline_buf]
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    mov     r12d, [rel g_net_ip]
+    call    parse_cmdline
+    mov     [rel g_net_ip], r12d
+    call    net_listen
+    jmp     .ret
+.empty:
+    lea     rsi, [rel msg_ud_none]
+    jmp     .say
+.no_imds:
+    lea     rsi, [rel msg_ud_noimds]
+.say:
+    mov     edi, 1
+    call    write_cstr
+.ret:
+    add     rsp, 8
+    pop     r12
+    pop     rbx
+    ret
+
 parse_cmdline:
     push    rbx
     push    r12
@@ -2406,6 +2639,18 @@ parse_cmdline:
     jmp     .tok_lp
 
 .parse_key:
+    ; GRUB re-quotes arguments containing spaces as a whole ("key=a b"),
+    ; so accept a quote before the key as well as after '=' (key="a b").
+    mov     byte [rel cmd_outer_quote], 0
+    mov     al, [rbx]
+    cmp     al, '"'
+    je      .outer_quote
+    cmp     al, "'"
+    jne     .key_start
+.outer_quote:
+    mov     [rel cmd_outer_quote], al
+    inc     rbx
+.key_start:
     ; Extract key up to '=' or whitespace or NUL
     lea     rdi, [rel cmd_key_buf]
     xor     ecx, ecx
@@ -2434,7 +2679,9 @@ parse_cmdline:
     ; Extract value (supports "..." or '...' quoting, or unquoted word)
     lea     r12, [rel cmd_val_buf]
     xor     ecx, ecx
-    mov     dl, 0                       ; quote char (0 = none)
+    mov     dl, [rel cmd_outer_quote]   ; quote char (0 = none)
+    test    dl, dl
+    jnz     .val_lp                     ; "key=value" form: closing quote ends value
     mov     al, [rbx]
     cmp     al, '"'
     je      .start_quote
@@ -2574,10 +2821,21 @@ parse_cmdline:
     lea     rsi, [rel key_shutdown]
     call    str_eq
     test    eax, eax
-    jz      .chk_batch
+    jz      .chk_x2apic
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel opt_shutdown], eax
+    jmp     .tok_lp
+
+.chk_x2apic:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_x2apic]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_batch
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel g_opt_x2apic], eax
     jmp     .tok_lp
 
 .chk_batch:
@@ -2600,13 +2858,90 @@ parse_cmdline:
     lea     rsi, [rel key_vnni]
     call    str_eq
     test    eax, eax
-    jz      .chk_ptoks
+    jz      .chk_idle
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     test    eax, eax
     setz    al
     movzx   eax, al
-    mov     [rel g_vnni_off], eax       ; vnni=0: AVX2 batched kernel
+    mov     [rel g_vnni_off], eax        ; vnni=0: AVX2 batched kernel
+    jmp     .tok_lp
+
+.chk_idle:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_idle]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_net
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    test    eax, eax
+    setz    al
+    movzx   eax, al
+    mov     [rel g_idle_off], eax        ; idle=0: spin instead of halting
+    jmp     .tok_lp
+
+.chk_net:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_net]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_userdata
+    lea     rdi, [rel cmd_val_buf]
+    lea     rsi, [rel val_echo]
+    call    str_eq
+    test    eax, eax
+    jz      .net_not_echo
+    mov     dword [rel g_net_mode], 1
+    jmp     .tok_lp
+.net_not_echo:
+    lea     rdi, [rel cmd_val_buf]
+    lea     rsi, [rel val_chat]
+    call    str_eq
+    test    eax, eax
+    jz      .net_not_chat
+    mov     dword [rel g_net_mode], 2
+    jmp     .tok_lp
+.net_not_chat:
+    lea     rdi, [rel cmd_val_buf]
+    lea     rsi, [rel val_http]
+    call    str_eq
+    test    eax, eax
+    jz      .tok_lp
+    mov     dword [rel g_net_mode], 3
+    jmp     .tok_lp
+
+.chk_userdata:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_userdata]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ip
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel opt_userdata], eax
+    jmp     .tok_lp
+
+.chk_ip:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_ip]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_port
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_ipv4
+    mov     [rel g_net_ip], eax
+    jmp     .tok_lp
+
+.chk_port:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_port]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ptoks
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel g_net_port], eax
     jmp     .tok_lp
 
 .chk_ptoks:
@@ -2716,7 +3051,142 @@ parse_cmdline:
 ; ============================================================================
 ; Read-Only Strings & Constants
 ; ============================================================================
+; ============================================================================
+; void print_hw_diag(void)
+; "[hw] boot=mb2 acpi=bootloader apic=x2apic tsc=kvmclock 2900MHz hv=KVMKVMKVM cpus=4/4"
+; ============================================================================
+print_hw_diag:
+    push    rbx
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_boot]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_boot_proto]
+    call    write_u64
+
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_acpi]
+    call    write_cstr
+    mov     eax, [rel g_acpi_src]
+    cmp     eax, 2
+    jbe     .acpi_ok
+    xor     eax, eax
+.acpi_ok:
+    lea     rbx, [rel hw_acpi_names]
+    mov     rsi, [rbx + rax*8]
+    mov     edi, 1
+    call    write_cstr
+
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_apic]
+    call    write_cstr
+    lea     rsi, [rel hw_xapic]
+    cmp     dword [rel g_apic_x2], 0
+    je      .apic_p
+    lea     rsi, [rel hw_x2apic]
+.apic_p:
+    mov     edi, 1
+    call    write_cstr
+
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_tsc]
+    call    write_cstr
+    mov     eax, [rel g_tsc_src]
+    cmp     eax, TSC_SRC_PIT
+    jbe     .tsc_ok
+    xor     eax, eax
+.tsc_ok:
+    lea     rbx, [rel hw_tsc_names]
+    mov     rsi, [rbx + rax*8]
+    mov     edi, 1
+    call    write_cstr
+    mov     edi, 1
+    lea     rsi, [rel hw_sp]
+    call    write_cstr
+    mov     edi, 1
+    mov     rsi, [rel g_tsc_mhz]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_mhz]
+    call    write_cstr
+
+    lea     rsi, [rel hv_sig]
+    cmp     byte [rsi], 0
+    jne     .hv_p
+    lea     rsi, [rel hw_dash]
+.hv_p:
+    mov     edi, 1
+    call    write_cstr
+
+    mov     edi, 1
+    lea     rsi, [rel hw_lbl_cpus]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_smp_online_cpus]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_slash]
+    call    write_cstr
+    mov     edi, 1
+    mov     esi, [rel g_smp_total_cpus]
+    call    write_u64
+    mov     edi, 1
+    lea     rsi, [rel msg_nl]
+    call    write_cstr
+    pop     rbx
+    ret
+
+; uint32 parse_ipv4(const char *s rdi) -> eax = a.b.c.d in network byte order
+parse_ipv4:
+    xor     eax, eax
+    xor     ecx, ecx                    ; bit position of the current octet
+    xor     edx, edx                    ; current octet value
+.lp:
+    movzx   r8d, byte [rdi]
+    inc     rdi
+    cmp     r8b, '0'
+    jb      .sep
+    cmp     r8b, '9'
+    ja      .sep
+    imul    edx, edx, 10
+    sub     r8d, '0'
+    add     edx, r8d
+    jmp     .lp
+.sep:
+    and     edx, 255
+    shl     edx, cl
+    or      eax, edx
+    xor     edx, edx
+    add     ecx, 8
+    test    r8b, r8b
+    jz      .ret
+    cmp     ecx, 32
+    jb      .lp
+.ret:
+    ret
+
 section .rodata
+hw_lbl_boot:    db "[hw] boot=mb", 0
+hw_lbl_acpi:    db " acpi=", 0
+hw_lbl_apic:    db " apic=", 0
+hw_lbl_tsc:     db " tsc=", 0
+hw_lbl_mhz:     db "MHz hv=", 0
+hw_lbl_cpus:    db " cpus=", 0
+hw_sp:          db " ", 0
+hw_dash:        db "-", 0
+hw_xapic:       db "xapic", 0
+hw_x2apic:      db "x2apic", 0
+hw_acpi_none:   db "none", 0
+hw_acpi_bios:   db "bios", 0
+hw_acpi_bl:     db "bootloader", 0
+hw_tsc_default: db "default!", 0
+hw_tsc_hv:      db "cpuid-hv", 0
+hw_tsc_kvm:     db "kvmclock", 0
+hw_tsc_15:      db "cpuid-15", 0
+hw_tsc_pit:     db "pit", 0
+align 8
+hw_acpi_names:  dq hw_acpi_none, hw_acpi_bios, hw_acpi_bl
+hw_tsc_names:   dq hw_tsc_default, hw_tsc_hv, hw_tsc_kvm, hw_tsc_15, hw_tsc_pit
 align 8
 d_1e6:          dq 1000000.0
 d_1e9:          dq 1000000000.0
@@ -2761,9 +3231,9 @@ ban_qwen35:     db "Qwen3.5-2B", 0
 
 msg_prompt_lbl: db "Prompt: ", 0
 %if MAX_CHAT_SESSIONS > 1
-msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens /more /clear /think /nothink /bench /clock /turbo /halt /reboot /help", 10
+msg_repl_help:  db "Chat: /new /sessions /use N /status /tokens /more /clear /think /nothink /bench /vnni 0|1 /batch 0|1 /clock /turbo /halt /reboot /help", 10
 %else
-msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /new, /think, /nothink, /bench, /clock, /turbo, /halt, /reboot, /help)", 10
+msg_repl_help:  db "Interactive Bare-Metal Chat (/status, /tokens, /more, /clear, /new, /think, /nothink, /bench, /vnni 0|1, /batch 0|1, /clock, /turbo, /halt, /reboot, /help)", 10
 %endif
                 db "/clock reports TSC vs effective MHz;  /turbo on|off enables or parks turbo/HWP", 10
                 db "Ctrl-R or a serial BREAK reboots at any time, even mid-generation", 10, 0
@@ -2838,6 +3308,15 @@ cmd_reboot:     db "/reboot", 0
 cmd_quit:       db "/quit", 0
 cmd_exit:       db "exit", 0
 cmd_clear:      db "/clear", 0
+cmd_vnni0:      db "/vnni 0", 0
+cmd_vnni1:      db "/vnni 1", 0
+cmd_batch0:     db "/batch 0", 0
+cmd_batch1:     db "/batch 1", 0
+msg_knob_vnni:  db "[vnni=", 0
+msg_knob_batch: db " batch=", 0
+msg_knob_end:   db "]", 10, 0
+align 8
+knob_tab:       dq cmd_vnni0, cmd_vnni1, cmd_batch0, cmd_batch1, 0
 cmd_new:        db "/new", 0
 cmd_reset:      db "/reset", 0
 %if MAX_CHAT_SESSIONS > 1
@@ -2871,8 +3350,22 @@ key_think:        db "think", 0
 key_raw:          db "raw", 0
 key_shift:        db "ctx_shift", 0
 key_shutdown:     db "shutdown", 0
+key_x2apic:       db "x2apic", 0
 key_batch:        db "batch", 0
 key_vnni:         db "vnni", 0
+key_idle:         db "idle", 0
+key_net:          db "net", 0
+key_ip:           db "ip", 0
+key_userdata:     db "userdata", 0
+msg_ud:           db "[imds] user-data: ", 0
+msg_ud_none:      db "[imds] no user-data", 10, 0
+msg_ud_noimds:    db "[imds] no instance metadata service (user-data skipped)", 10, 0
+key_port:         db "port", 0
+val_echo:         db "echo", 0
+val_chat:         db "chat", 0
+val_http:         db "http", 0
+msg_echo_ready:   db "[net] echo server ready (model-free mode)", 10, 0
+msg_err_net:      db "[FATAL] network init failed (no NIC, or no DHCP reply without ip=)", 10, 0
 key_print_tokens: db "print_tokens", 0
 %ifdef QWEN35
 key_taps:         db "taps", 0
@@ -2906,7 +3399,7 @@ msg_err_avx2:   db "[FATAL] CPU lacks SSE2/FXSR (not an x86-64 CPU?)", 10, 0
 msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
 %endif
 msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
-msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
+msg_err_mod:    db "[FATAL] No model: no .asmbin Multiboot module (-initrd model.asmbin) and no NVMe namespace with one at LBA 0", 10, 0
 msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
 %ifdef QWEN35
 msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G, or -m 4G for the 2B model)", 10, 0
@@ -2920,6 +3413,7 @@ msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
 ; Kernel State (.bss)
 ; ============================================================================
 section .bss
+cmd_outer_quote:  resb 1
 alignb 8
 g_mod_start:      resq 1
 g_mod_end:        resq 1
@@ -2952,6 +3446,7 @@ opt_taps:         resd 1
 opt_logits:       resd 1
 %endif
 opt_has_prompt:   resd 1
+opt_userdata:     resd 1
 cur_show_ttft:    resd 1
 
 tm_boot_ready:    resq 1

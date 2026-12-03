@@ -1,0 +1,28 @@
+[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[2J[01;01H[=3h[2J[01;01H[0m[35m[40m[2J[01;01H[=3h[2J[01;01H[0m[37m[40m[H[J[1;1H[H[J[1;1H    Booting `asm-llm OS (Qwen3-0.6B, bare metal)'Booting `asm-llm OS (Qwen3-0.6B, bare metal)'
+
+
+
+asm-llm: loading kernel + model (multiboot2)...asm-llm: loading kernel + model (multiboot2)...
+
+WARNING: no console will be available to OSWARNING: no console will be available to OS
+
+error: no suitable video mode found.
+error: no suitable video mode found.
+[hw] boot=mb2 acpi=bootloader apic=xapic tsc=cpuid-hv 2400MHz hv=KVMKVMKVM cpus=2/2
+==============================================================================
+  asm-llm OS v2.0 | Bare-Metal Qwen3-0.6B in 100% Pure x86-64 Assembly
+==============================================================================
+  CPU   : Intel(R) Xeon(R) Platinum 8488C (AVX2+FMA, 2400 MHz)
+  SMP   : 2/2 x86-64 cores online (APIC INIT-SIPI-SIPI, lock-free)
+  RAM   : 8028 MiB | Arena: 449 MiB | Boot: 58.15 ms
+  Model : Qwen3-0.6B Q8_0 (614 MiB @ 0x01300000, 28L, ctx=2048)
+==============================================================================
+Prompt: Explain how a CPU cache works in 3 concise sentences.
+PROMPT_TOKENS:151644,872,198,840,20772,1246,264,13940,6500,4278,304,220,18,63594,22870,13,151645,198,151644,77091,198,151667,271,151668,271
+A CPU cache is a small amount of memory used to store frequently accessed data and instructions. It helps speed up processing by storing data that is likely to be used again. The cache is organized in a way that allows it to quickly retrieve data from memory when needed.
+GEN_TOKENS:32,13940,6500,374,264,2613,3311,315,4938,1483,311,3553,13814,24758,821,323,11221,13,1084,8609,4628,705,8692,553,27572,821,429,374,4363,311,387,1483,1549,13,576,6500,374,16645,304,264,1616,429,6147,432,311,6157,17179,821,504,4938,979,4362,13
+[asm-llm-os] prefill: 25 tok in 848.95 ms (29.45 tok/s)
+[asm-llm-os] decode : 53 tok in 2455.78 ms (21.17 tok/s, cores=2) ctx=80/2048
+[asm-llm-os] boot   : ready 58.15 ms | boot->1st-tok 924.86 ms
+Interactive Bare-Metal Chat (/clear, /think, /nothink, /bench, /halt, /help)
+
