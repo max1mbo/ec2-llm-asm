@@ -1,0 +1,33 @@
+# ec2/netsplit.py 54.244.59.246 --n 10 (m7i-flex.large, 2 vCPU, us-west-2; client ~27 ms away), 2026-12-29
+# kernel exp/llmp 18ba524, net=http userdata=1, ctx=4096; server times from the COM1 log
+
+54.244.59.246: median (p10, p90)
+
+1. network only
+  ICMP ping RTT                                 26.6 ms  (p10 25.3, p90 29.0, n=20) 
+  TCP connect (SYN -> SYN/ACK)                  27.6 ms  (p10 26.8, p90 30.2, n=10) 
+  HTTP GET /health (connect + req + close)      59.1 ms  (p10 54.9, p90 62.3, n=10) 
+  LLMP REQ -> RACK                              26.1 ms  (p10 25.5, p90 28.2, n=10) 
+  LLMP empty request -> END                     52.1 ms  (p10 51.5, p90 54.0, n=10) 
+
+2. one token, fresh prompt (client total; server = prefill + 1 decode)
+  HTTP POST, not streamed, client              223.1 ms  (p10 219.9, p90 230.3, n=10) 
+  HTTP POST, not streamed, server (model)      136.5 ms  (p10 134.0, p90 139.0, n=10) 
+  HTTP POST, not streamed, client - server      86.6 ms  (p10 84.6, p90 91.3, n=10) <- network + protocol
+  LLMP, client                                 193.4 ms  (p10 191.0, p90 196.3, n=10) 
+  LLMP, server (model)                         137.0 ms  (p10 136.0, p90 139.0, n=10) 
+  LLMP, client - server                         56.1 ms  (p10 55.2, p90 60.3, n=10) <- network + protocol
+
+3. 200 streamed tokens
+  HTTP SSE: first token, client                160.0 ms  (p10 159.9, p90 164.1, n=3) 
+  HTTP SSE: prefill, server                     87.0 ms  (p10 87.0, p90 88.0, n=3) 
+  HTTP SSE: first token - prefill               73.0 ms  (p10 72.9, p90 76.1, n=3) <- network + protocol
+  HTTP SSE: decode per token, server            47.0 ms  (p10 44.9, p90 47.2, n=3) 
+  HTTP SSE: gap between chunks, client          47.2 ms  (p10 45.8, p90 48.7, n=415) 
+                                             jitter (stdev) 1.2 ms
+  LLMP: first token, client                    129.9 ms  (p10 128.4, p90 130.9, n=3) 
+  LLMP: prefill, server                         88.0 ms  (p10 87.0, p90 89.0, n=3) 
+  LLMP: first token - prefill                   41.9 ms  (p10 40.4, p90 42.9, n=3) <- network + protocol
+  LLMP: decode per token, server                47.2 ms  (p10 46.9, p90 47.3, n=3) 
+  LLMP: gap between chunks, client              47.4 ms  (p10 46.0, p90 48.8, n=597) 
+                                             jitter (stdev) 1.0 ms

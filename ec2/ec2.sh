@@ -162,10 +162,13 @@ cmd_net_plan() {
     aws ec2 authorize-security-group-ingress --group-id "$sg" --ip-permissions \
         "IpProtocol=tcp,FromPort=$PORT,ToPort=$PORT,IpRanges=[{CidrIp=$myip/32}]" \
         "IpProtocol=icmp,FromPort=-1,ToPort=-1,IpRanges=[{CidrIp=$myip/32}]" >/dev/null 2>&1 || true
+    aws ec2 authorize-security-group-ingress --group-id "$sg" --ip-permissions \
+        "IpProtocol=udp,FromPort=$((PORT + 1)),ToPort=$((PORT + 1)),IpRanges=[{CidrIp=$myip/32}]" \
+        >/dev/null 2>&1 || true         # LLMP (llmp.asm); separate: a duplicate fails the call
     save_state NET_SUBNET "$subnet"
     save_state NET_IP "$ip"
     save_state NET_SG "$sg"
-    log "subnet $subnet ($cidr), private ip $ip, sg $sg open to $myip/32 (tcp/$PORT, icmp)"
+    log "subnet $subnet ($cidr), private ip $ip, sg $sg open to $myip/32 (tcp/$PORT, udp/$((PORT + 1)), icmp)"
     echo "$ip"
 }
 
