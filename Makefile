@@ -65,6 +65,9 @@ endif
 # Portable defaults (override on CLI, e.g. make inference FAST_Q8=0)
 FAST_Q8 ?= 1
 AVX1    ?= 0
+# AMX=0: omit the AMX prefill kernels (EC2 fork; otherwise selected at run time
+# on CPUs with AMX-INT8 / AMX-BF16, --no-amx / --no-amx-attn turn them off).
+AMX     ?= 1
 AVX_VNNI ?= 1
 TEST_K ?= 160
 REQUIRE_AVX_VNNI ?= 0
@@ -106,6 +109,12 @@ TLOG ?= 0
 NET ?= 0
 NIC_LOG ?= 0
 KVM_IDLE ?= 0
+ifeq ($(NET),1)
+$(error EC2 fork: its own PCI / virtio-net / ENA / TCP stack is always linked; upstream NET=1 is not supported)
+endif
+ifneq ($(KVM_IDLE),0)
+$(error EC2 fork: idle cores halt with the fork's wake-IPI / LAPIC-timer code; upstream KVM_IDLE=1 is not supported)
+endif
 
 ifneq ($(words $(CHAT_SESSIONS)),1)
 $(error CHAT_SESSIONS must be one integer from 1 to 4)
@@ -127,12 +136,12 @@ $(error TLOG must be 0 or 1)
 endif
 
 # Stamp file tracks FAST_Q8 / AVX1 / SSE2 compile-time toggles so toggling rebuilds cleanly
-FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_avxvnni_$(AVX_VNNI)
+FAST_Q8_STAMP := $(BUILD)/.cfg_q8_$(FAST_Q8)_avx1_$(AVX1)_sse2_$(SSE2)_avxvnni_$(AVX_VNNI)_amx_$(AMX)
 CHAT_SESSIONS_STAMP := $(BUILD)/.chat_sessions_$(CHAT_SESSIONS)
 
 # --- Shared x86-64 NASM modules ---
 SHARED_DIR := shared
-AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -I$(SHARED_DIR)/
+AFLAGS     := -f elf64 -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DAMX=$(AMX) -DSSE2=$(SSE2) -I$(SHARED_DIR)/
 
 # --- Phase 1: Qwen3-0.6B Linux Inference Engine (12 KB static ELF) ---
 ifeq ($(FAST_Q8):$(AVX1):$(SSE2),1:0:0)
@@ -149,11 +158,12 @@ TARGET  := $(BUILD)/asm-llm
 TEST    := $(BUILD)/test_math
 TEST_Q4 := $(BUILD)/test_q4
 TEST_Q8R := $(BUILD)/test_q8r
+P1_MATMUL_OBJS := $(addprefix $(BUILD)/,matmul.o amx_matmul.o amx_attn.o)
 
 P1_SHARED_OBJS := \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
+	$(P1_MATMUL_OBJS) \
 	$(BUILD)/threads.o \
 	$(BUILD)/tokenizer.o \
 	$(BUILD)/pretok.o \
@@ -171,19 +181,19 @@ P1_QWEN35_OBJS   := $(patsubst $(BUILD)/%,$(P1_QWEN35_BUILD)/%,$(P1_OBJS)) \
 TEST_OBJS := \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
+	$(P1_MATMUL_OBJS) \
 	$(BUILD)/test_math.o
 
 TEST_Q4_OBJS := \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
+	$(P1_MATMUL_OBJS) \
 	$(BUILD)/test_q4.o
 
 TEST_Q8R_OBJS := \
 	$(BUILD)/syscalls.o \
 	$(BUILD)/math.o \
-	$(BUILD)/matmul.o \
+	$(P1_MATMUL_OBJS) \
 	$(BUILD)/test_q8r.o
 
 # --- Phase 2: Bare-Metal Bootable LLM OS (22 KB Multiboot 1 kernel) ---
@@ -209,7 +219,10 @@ OS_BUILD   := $(BUILD)/os$(OS_SUFFIX)
 OS_ELF64   := $(OS_BUILD)/asm-llm-os.elf64
 OS_ELF     := $(BUILD)/asm-llm-os$(OS_SUFFIX).elf
 OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_DISK    := $(BUILD)/asm-llm-os$(OS_SUFFIX).img
+OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
+OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DAMX=$(AMX) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(UEFI_TP_SELFTEST),1)
 OS_AFLAGS += -DTP_RUN_SELFTEST=1
 endif
@@ -231,10 +244,20 @@ OS_OBJS := \
 	$(OS_BUILD)/runtime.o \
 	$(OS_BUILD)/smp.o \
 	$(OS_BUILD)/cpupm.o \
+	$(OS_BUILD)/ec2pci.o \
+	$(OS_BUILD)/ec2vnet.o \
+	$(OS_BUILD)/ena.o \
+	$(OS_BUILD)/net.o \
+	$(OS_BUILD)/http.o \
+	$(OS_BUILD)/nvme.o \
+	$(OS_BUILD)/imds.o \
 	$(OS_BUILD)/kernel.o \
 	$(OS_BUILD)/math.o \
 	$(OS_BUILD)/matmul.o \
+	$(OS_BUILD)/amx_matmul.o \
+	$(OS_BUILD)/amx_attn.o \
 	$(OS_BUILD)/tokenizer.o \
+	$(OS_BUILD)/pretok.o \
 	$(OS_BUILD)/transformer.o \
 	$(OS_BUILD)/ctxshift.o \
 	$(OS_BUILD)/usb2ps2.o \
@@ -275,7 +298,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: fuzz-net fuzz-net-run all inference test-math test-avx-vnni test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check nettest clean
+.PHONY: fuzz-net fuzz-net-run all inference test-math test-avx-vnni test-q4 test-q8r check os os-qwen35 os-check os-iso os-iso-dual os-run isa-check train train-check check-all export-check qwen3-8b-check pretok-check long-prompt-check bpe-check nettest clean test-amx test-attn-amx os-disk os-run-uefi os-run-bios-disk
 
 all: inference $(TEST) os train
 
@@ -305,7 +328,7 @@ test-tp-run: $(BUILD)/test_tp_run
 	$(BUILD)/test_tp_run
 
 $(BUILD)/threads_tp_run_test.o: $(SHARED_DIR)/threads.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(SHARED_DIR)/sse2_compat.inc $(FAST_Q8_STAMP) | $(BUILD)
-	$(NASM) $(AFLAGS) $< -o $@
+	$(NASM) $(AFLAGS) -DAMX=0 $< -o $@
 
 $(BUILD)/test_tp_run.o: scripts/test_tp_run.asm $(SHARED_DIR)/constants.inc | $(BUILD)
 	$(NASM) -f elf64 -I$(SHARED_DIR)/ $< -o $@
@@ -333,6 +356,7 @@ $(BUILD)/main.o: $(P1_DIR)/main.asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/is
 	$(NASM) $(AFLAGS) $< -o $@
 
 $(BUILD)/pretok.o: $(SHARED_DIR)/unicode.inc
+$(addprefix $(BUILD)/,matmul.o amx_matmul.o amx_attn.o threads.o transformer.o): $(SHARED_DIR)/amx.inc
 
 $(BUILD)/test_math.o: $(P1_DIR)/test_math.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(BUILD) test-math-sse2-guard
 	$(NASM) $(AFLAGS) -DTEST_K=$(TEST_K) -DREQUIRE_AVX_VNNI=$(REQUIRE_AVX_VNNI) $< -o $@
@@ -403,6 +427,20 @@ q8r-avx-guard:
 test-q8r: $(TEST_Q8R)
 	python3 scripts/test_q8r.py --bin $(TEST_Q8R)
 
+.PHONY: test-amx test-attn-amx amx-test-guard
+amx-test-guard:
+	@test "$(AMX)" = 1 -a "$(FAST_Q8)" = 1 -a "$(AVX1)" != 1 -a "$(SSE2)" != 1 || { echo "AMX tests need AMX=1 FAST_Q8=1 AVX1=0 SSE2=0" >&2; exit 2; }
+
+test-amx: $(P1_MATMUL_OBJS) | amx-test-guard
+	$(CC) -O2 -no-pie -Wl,--gc-sections -o $(BUILD)/matmul_amx tests/kernels/matmul_amx.c $^ -lm
+	@for a in "64 1024 37" "70 2048 1" "64 1152 17" "32 1024 33" "1024 1024 128 28" "1024 3072 128 28" "256 12288 128"; do \
+		$(BUILD)/matmul_amx $$a || exit 1; done
+
+test-attn-amx: $(P1_MATMUL_OBJS) | amx-test-guard
+	$(CC) -O2 -no-pie -Wl,--gc-sections -o $(BUILD)/attn_amx tests/kernels/attn_amx.c $^ -lm
+	@for a in "1 0" "8 0" "5 3" "32 0" "17 40" "32 31" "32 100" "9 1000" "32 2016"; do \
+		$(BUILD)/attn_amx $$a || exit 1; done
+
 check: $(TARGET)
 	ls -la $(TARGET)
 	file $(TARGET)
@@ -430,7 +468,18 @@ $(OS_BUILD)/math.o: $(SHARED_DIR)/math.asm $(SHARED_DIR)/isa.inc $(SHARED_DIR)/s
 $(OS_BUILD)/matmul.o: $(SHARED_DIR)/$(MATMUL_SRC).asm $(SHARED_DIR)/constants.inc $(SHARED_DIR)/isa.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
+$(OS_BUILD)/amx_matmul.o: $(SHARED_DIR)/amx_matmul.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/amx_attn.o: $(SHARED_DIR)/amx_attn.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(addprefix $(OS_BUILD)/,boot.o kernel.o smp.o matmul.o amx_matmul.o amx_attn.o transformer.o): $(SHARED_DIR)/amx.inc
+
 $(OS_BUILD)/tokenizer.o: $(SHARED_DIR)/tokenizer.asm $(SHARED_DIR)/constants.inc | $(OS_BUILD)
+	$(NASM) $(OS_AFLAGS) $< -o $@
+
+$(OS_BUILD)/pretok.o: $(SHARED_DIR)/pretok.asm $(SHARED_DIR)/unicode.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
 $(OS_BUILD)/ctxshift.o: $(SHARED_DIR)/ctxshift.asm $(SHARED_DIR)/constants.inc $(FAST_Q8_STAMP) | $(OS_BUILD)
@@ -490,6 +539,27 @@ os-check: $(OS_ELF)
 
 os-iso: $(OS_ELF)
 	bash scripts/mkiso.sh "$(OS_ELF)" "$(MODEL)" "$(OS_ISO)" '$(CMDLINE)'
+
+# Raw GPT disk image (UEFI + optional legacy BIOS GRUB, multiboot2) for EC2/EBS
+os-disk: $(OS_ELF)
+	bash scripts/mkdisk.sh "$(OS_ELF)" "$(MODEL)" "$(OS_DISK)" '$(CMDLINE)'
+
+# Boot the disk image like an EC2 Nitro instance: OVMF UEFI, root disk on NVMe
+os-run-uefi:
+	cp $(OVMF_VARS) $(BUILD)/OVMF_VARS.fd
+	qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -m $(RAM) -smp $(SMP) \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(BUILD)/OVMF_VARS.fd \
+		-drive file=$(OS_DISK),if=none,id=root,format=raw \
+		-device nvme,drive=root,serial=asmllm0 \
+		-nographic -no-reboot
+
+# Boot the disk image with SeaBIOS (legacy BIOS; needs grub-pc-bin at build)
+os-run-bios-disk:
+	qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -m $(RAM) -smp $(SMP) \
+		-drive file=$(OS_DISK),if=none,id=root,format=raw \
+		-device nvme,drive=root,serial=asmllm0 \
+		-nographic -no-reboot
 
 # Scan built binaries for instructions outside the selected baseline.
 #   AVX1=1: Phase 1 + Phase 2 binaries against the AVX1 (Sandy Bridge) profile

@@ -79,14 +79,20 @@ default rel
 ; Batched prefill activations: PREFILL_BATCH_MAX tokens x K <= PREFILL_MAX_K,
 ; slot strides Q8B_XQ_STRIDE / Q8B_XS_STRIDE (constants.inc).
 %include "constants.inc"
+%include "amx.inc"
 %define Q8B_MAX_N     PREFILL_BATCH_MAX
 %if (Q8B_MAX_N % 16) != 0
 %error "q8r_vnni_range loads 16 token slots at a time: Q8B_MAX_N must be a multiple of 16"
 %endif
 
+%if HAVE_AMX
+extern g_amx, amx_detect, matmul_q8_0_amx_range
+%endif
+
 section .text
 
 global matmul_set_fp16
+global g_fp16_scales, g_q8vnni             ; read by amx_detect, set by the OS /vnni knob
 %if FAST_Q8 && !AVX1 && !SSE2 && AVX_VNNI
 global matmul_init_cpu_features
 %endif
@@ -166,6 +172,9 @@ matmul_set_fp16:
 .vnni_set:
     mov     [rel g_q8vnni], r8d
     pop     rbx
+%if HAVE_AMX
+    call    amx_detect                  ; g_amx (needs g_q8vnni, fp16 scales)
+%endif
 %endif
 %endif
     ret
@@ -1747,7 +1756,14 @@ matmul_q8_0_batch_range:
     test    ecx, 127                    ; whole 128-byte groups only
     jnz     .bavx2
     test    rcx, rcx
-    jnz     q8r_vnni_range
+    jz      .bavx2
+%if HAVE_AMX
+    cmp     dword [rel g_amx], 0        ; AMX-INT8 (opt-out: --no-amx)
+    je      q8r_vnni_range
+    cmp     qword [rel q8b_n], AMX_MIN_N
+    jae     matmul_q8_0_amx_range
+%endif
+    jmp     q8r_vnni_range
 .bavx2:
 %endif
     push    rbx
@@ -1935,6 +1951,7 @@ align 16
 %endrep
 %endmacro
 
+global q8r_vnni_range                   ; also the AMX kernel's row-tail fallback
 q8r_vnni_range:
     push    rbx
     push    rbp
