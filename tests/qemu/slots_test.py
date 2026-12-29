@@ -7,6 +7,11 @@ reference (greedy; without AMX the batched kernels give the same bits), and
 the batch must be faster. Also: more clients than slots (BUSY, retry after
 retry_ms), a long prompt arriving while the others decode, HTTP meanwhile.
 
+Every prompt is run once first, so that each later run finds it whole in a
+slot's cache and prefills the same one token: on EC2 a long prefill chunk
+takes AMX and a short one VNNI, and the greedy text can depend on that - the
+comparison is about the batched decode, not about the prefill kernels.
+
     make os && tests/qemu/slots_test.py [--slots 4] [--host H]
 """
 import argparse
@@ -70,6 +75,7 @@ class Run:
 
 def tests(host, n_slots, t):
     n = n_slots
+    run_all(host, [body(i) for i in range(2 * n)])     # each prompt cached in a slot
     # reference: one at a time
     t0 = time.monotonic()
     ref = [llmp.Client(host).chat(body(i)) for i in range(2 * n)]
@@ -98,8 +104,9 @@ def tests(host, n_slots, t):
                           + "The quick brown fox jumps over the lazy dog. " * 150}],
             "max_tokens": 20, "temperature": 0,
             "chat_template_kwargs": {"enable_thinking": False}}
-    long_ref = llmp.Client(host).chat(long)
     bodies = [body(i, 120) for i in range(n - 1)]
+    run_all(host, bodies + [long])
+    long_ref = llmp.Client(host).chat(long)
     refs = [llmp.Client(host).chat(b) for b in bodies]
     out, busy = {}, {}
     ts = [threading.Thread(target=chat_retry, args=(host, b, out, k, busy))

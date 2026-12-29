@@ -58,7 +58,7 @@ Nitro), and the instance is terminated, which also discards its console buffer.
 | `first-boot-m7i-flex.large.txt` | COM1 log of the first successful EC2 boot |
 | `netsplit.py` | network vs model time, HTTP vs LLMP (server times from the COM1 log); `netsplit-m7i-flex.large.txt`: a run from ~27 ms away |
 | `batchscale.py` | would batched decode pay off: step time vs N (prefill of N tokens past a cached prefix, from LLMP's END); `batchscale-m7i-flex.large.txt` |
-| `slotbench.py` | LLMP throughput vs concurrent clients (`slots=`) |
+| `slotbench.py` | LLMP throughput vs concurrent clients (`slots=`); `slotbench-m7i-flex.large.txt` |
 | `llmp.py` | LLMP client (UDP, stdlib only): `ec2/llmp.py HOST "prompt" [--loss 0.2]`; protocol in `02-baremetal-os/llmp.asm` |
 
 ## What Nitro looks like from a bare-metal guest
