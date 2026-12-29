@@ -248,6 +248,7 @@ OS_OBJS := \
 	$(OS_BUILD)/ena.o \
 	$(OS_BUILD)/net.o \
 	$(OS_BUILD)/http.o \
+	$(OS_BUILD)/llmp.o \
 	$(OS_BUILD)/nvme.o \
 	$(OS_BUILD)/imds.o \
 	$(OS_BUILD)/kernel.o \

@@ -56,6 +56,7 @@ Nitro), and the instance is terminated, which also discards its console buffer.
 | `bench-linux.sh` | Linux baseline on the same instance type: `launch` / `wait` / `results` / `save` (AMI with prebuilt tools) / `terminate` |
 | `bench/linux-bench.sh` | user-data for that instance: builds llm.asm Phase 1 + llama.cpp, runs both, prints `BENCH|` lines to `/dev/ttyS0`; also runs locally |
 | `first-boot-m7i-flex.large.txt` | COM1 log of the first successful EC2 boot |
+| `llmp.py` | LLMP client (UDP, stdlib only): `ec2/llmp.py HOST "prompt" [--loss 0.2]`; protocol in `02-baremetal-os/llmp.asm` |
 
 ## What Nitro looks like from a bare-metal guest
 
@@ -340,6 +341,7 @@ make os
 tests/qemu/hw_matrix.sh                 # TSC / APIC / ACPI bring-up matrix (stub model)
 tests/qemu/infer_compare.sh             # greedy tokens vs git REF: MB1, x2APIC, no PIT, UEFI disk, BIOS disk
 tests/qemu/net_test.sh                  # virtio-net: 1 MiB echo, reconnects, chat over nc
+tests/qemu/llmp_test.py                 # LLMP vs HTTP, loss up to 40%, resend, resume, busy, cancel, lease
 # model from NVMe: the .asmbin padded to whole MiB as a raw drive, no -initrd
 cp model.asmbin /tmp/m.img && truncate -s %1M /tmp/m.img
 qemu-system-x86_64 -enable-kvm -cpu host -m 4G -smp 4 -kernel build/asm-llm-os.elf \

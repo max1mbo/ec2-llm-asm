@@ -11,9 +11,10 @@
 ;   ARP:  replies to requests for our IP (no resolver: replies go to the
 ;         source MAC of the received frame, which on EC2 is the VPC router)
 ;   IPv4: no options sent, fragments dropped, DF set
-;   UDP:  DHCP client only (DISCOVER / OFFER / REQUEST / ACK, no renewal: an
-;         EC2 private address belongs to the interface for its lifetime). The
-;         reply's source MAC (the VPC router) is the gateway for tcp_connect.
+;   UDP:  LLMP (llmp.asm, net=http) and the DHCP client (DISCOVER / OFFER /
+;         REQUEST / ACK, no renewal: an EC2 private address belongs to the
+;         interface for its lifetime). The reply's source MAC (the VPC
+;         router) is the gateway for tcp_connect.
 ;   ICMP: echo reply
 ;   TCP:  passive open, MSS option, fixed window = free buffer space,
 ;         in-order receive only (out-of-order -> dup ACK), go-back-N
@@ -61,6 +62,7 @@ extern pci_dump
 extern timer_ns
 extern console_write_cstr
 extern write_hex64_raw
+extern llmp_input, llmp_tick, g_llmp_port_be
 
 section .text
 
@@ -81,6 +83,7 @@ global tcp_connect
 global tcp_state
 global net_listen
 global net_irq_arm
+global udp_send
 
 ; ----------------------------------------------------------------------------
 ; int net_init(void) -> 0 ok, -1 no usable NIC
@@ -233,6 +236,7 @@ net_poll:
     call    tcp_output
 .no_retry:
     call    tcp_timer
+    call    llmp_tick
     pop     rbx
     mov     dword [rel in_poll], 0
 .ret:
@@ -350,10 +354,30 @@ ip_input:
 .ret:
     ret
 
-; udp_input(frame rdi, ip rsi, payload rdx, plen ecx): DHCP replies only
+; udp_input(frame rdi, ip rsi, payload rdx, plen ecx): LLMP (llmp.asm) and
+; DHCP replies
 udp_input:
     cmp     ecx, 8
     jb      .ret
+    mov     ax, [rel g_llmp_port_be]
+    test    ax, ax
+    jz      .dhcp
+    cmp     ax, [rdx + 2]
+    jne     .dhcp
+    movzx   eax, word [rdx + 4]         ; UDP length
+    xchg    al, ah
+    cmp     eax, 8
+    jb      .ret
+    cmp     eax, ecx
+    ja      .ret
+    mov     r10d, [rsi + 12]            ; src ip
+    movzx   ecx, word [rdx]             ; src port
+    lea     r8, [rdi + 6]               ; src mac
+    lea     rdi, [rdx + 8]
+    lea     esi, [eax - 8]
+    mov     edx, r10d
+    jmp     llmp_input
+.dhcp:
     cmp     byte [rel dhcp_active], 0
     je      .ret
     cmp     word [rdx + 2], 0x4400      ; dst port 68 (big-endian)
@@ -363,6 +387,69 @@ udp_input:
     jmp     dhcp_input
 .ret:
     ret
+
+; udp_send(peer rdi {ip u32, port u16 network order, mac[6]}, data rsi,
+;          len edx <= 1472): one datagram from the LLMP port, with checksum
+udp_send:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     r14d, edx
+    lea     r8, [rel txbuf]
+    mov     eax, [r12 + 6]
+    mov     [r8], eax
+    mov     ax, [r12 + 10]
+    mov     [r8 + 4], ax
+    call    put_src_mac
+    mov     word [r8 + 12], 0x0008
+    lea     ebx, [r14d + 28]            ; ip total length
+    mov     edi, [r12]
+    mov     al, 17
+    call    put_ip_hdr
+    lea     r9, [r8 + 34]
+    mov     ax, [rel g_llmp_port_be]
+    mov     [r9], ax
+    mov     ax, [r12 + 4]
+    mov     [r9 + 2], ax
+    lea     eax, [r14d + 8]
+    xchg    al, ah
+    mov     [r9 + 4], ax
+    mov     word [r9 + 6], 0
+    lea     rdi, [r9 + 8]
+    mov     rsi, r13
+    mov     ecx, r14d
+    rep     movsb
+    ; pseudo header: src, dst, zero/proto, udp length
+    movzx   edx, word [r8 + 26]
+    movzx   eax, word [r8 + 28]
+    add     edx, eax
+    movzx   eax, word [r8 + 30]
+    add     edx, eax
+    movzx   eax, word [r8 + 32]
+    add     edx, eax
+    add     edx, 0x1100                 ; bytes 00 11 as a little-endian word
+    movzx   eax, word [r9 + 4]
+    add     edx, eax
+    mov     rdi, r9
+    lea     esi, [r14d + 8]
+    call    csum_add
+    call    csum_fold
+    test    ax, ax
+    jnz     .cs
+    mov     ax, 0xFFFF                  ; 0 means "no checksum"
+.cs:
+    mov     [r9 + 6], ax
+    lea     ecx, [r14d + 42]
+    add     rsp, 8
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    jmp     tx_frame
 
 ; icmp_input(frame rdi, ip rsi, payload rdx, plen ecx): echo request -> reply
 icmp_input:

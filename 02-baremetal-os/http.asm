@@ -12,7 +12,9 @@
 ;   GET  /health                "ok"
 ;
 ; HTTP/1.1, one request per connection (Connection: close, the server closes
-; after the response), one connection at a time (net.asm). A streamed reply is
+; after the response), one connection at a time (net.asm). The same requests
+; also come over LLMP (llmp.asm, UDP port= + 1): the body is the same JSON, the
+; reply is the raw text (thinking between <think> and </think>). A streamed reply is
 ; Server-Sent Events: one chunk per token (complete UTF-8 only), thinking as
 ; delta.reasoning_content, then finish_reason, usage, [DONE].
 ;
@@ -62,6 +64,13 @@ extern pick_next_token
 extern model_name
 extern opt_think
 extern opt_temp
+extern llmp_init
+extern llmp_take
+extern llmp_out
+extern llmp_alive
+extern llmp_end
+extern llmp_error
+extern llmp_finish
 
 global http_serve
 
@@ -99,6 +108,16 @@ http_serve:
 .loop:
     call    check_reboot_key
     call    net_poll
+    call    llmp_take                   ; a complete LLMP request?
+    test    rax, rax
+    jz      .tcp
+    mov     dword [rel r_proto], 1
+    mov     rsi, rax
+    call    http_chat                   ; rdx = body length
+    call    llmp_finish                 ; (no-op unless it ended without END)
+    mov     dword [rel r_proto], 0
+    jmp     .loop
+.tcp:
     call    tcp_take_new_conn
     test    eax, eax
     jz      .read
@@ -204,6 +223,7 @@ http_init:
     mov     edi, 1
     lea     rsi, [rel m_ready4]
     call    write_cstr
+    call    llmp_init
     pop     rbx
     ret
 .alloc:                                 ; rdi = size -> rax, halts on OOM
@@ -536,6 +556,12 @@ send_error:
     mov     edi, 1
     lea     rsi, [rel m_nl]
     call    write_cstr
+    cmp     dword [rel r_proto], 0
+    je      .http
+    mov     rsi, r12
+    call    llmp_error
+    jmp     .ret
+.http:
     lea     rdi, [rel eb]
     mov     qword [rdi + B_LEN], 0
     lea     rsi, [rel s_err_a]
@@ -553,6 +579,7 @@ send_error:
     lea     rsi, [rel eb]
     lea     rdx, [rel ct_json]
     call    send_body
+.ret:
     add     rsp, 8
     pop     r12
     pop     rbx
@@ -587,6 +614,10 @@ http_chat:
     jne     .no_stream
     mov     dword [rel r_stream], 1
 .no_stream:
+    cmp     dword [rel r_proto], 0      ; LLMP: the reply is its own stream
+    je      .proto_http
+    mov     dword [rel r_stream], 0
+.proto_http:
     ; stream_options.include_usage
     mov     dword [rel r_usage], 0
     mov     rsi, rbx
@@ -1165,6 +1196,15 @@ generate:
     mov     [rel in_think], eax
     mov     [rel strip_nl], eax
     mov     dword [rel aborted], 0
+    cmp     dword [rel r_proto], 0
+    je      .sse
+    test    eax, eax                    ; LLMP: the prompt opened <think>
+    jz      .first
+    lea     rsi, [rel s_think_on]
+    mov     edx, 7
+    call    llmp_out
+    jmp     .first
+.sse:
     cmp     dword [rel r_stream], 0
     je      .first
     lea     rdi, [rel hb]
@@ -1197,7 +1237,13 @@ generate:
     mov     rdi, r14
     call    emit_token
     inc     r15
+    cmp     dword [rel r_proto], 0
+    je      .tcp_alive
+    call    llmp_alive                  ; polls, sends the new bytes
+    jmp     .alive
+.tcp_alive:
     call    tcp_is_open
+.alive:
     test    eax, eax
     jz      .abort
     cmp     r15, [rel r_maxnew]
@@ -1233,6 +1279,8 @@ generate:
     call    timer_ns
     mov     [rel t_end], rax
     call    log_chat
+    cmp     dword [rel r_proto], 0
+    jne     .llmp_end
     cmp     dword [rel aborted], 0
     jne     .ret
     cmp     dword [rel r_stream], 0
@@ -1324,6 +1372,39 @@ generate:
     pop     rbp
     pop     rbx
     ret
+.llmp_end:
+    ; END: finish code, then prompt / cached / generated tokens, prefill and
+    ; decode ms
+    sub     rsp, 32
+    mov     rax, [rel tok_n]
+    mov     [rsp], eax
+    mov     rax, [rel r_cached]
+    mov     [rsp + 4], eax
+    mov     [rsp + 8], r15d
+    mov     rax, [rel t_prefill]
+    sub     rax, [rel t_start]
+    xor     edx, edx
+    mov     ecx, 1000000
+    div     rcx
+    mov     [rsp + 12], eax
+    mov     rax, [rel t_end]
+    sub     rax, [rel t_prefill]
+    xor     edx, edx
+    div     rcx
+    mov     [rsp + 16], eax
+    mov     edi, 3                      ; cancelled
+    cmp     dword [rel aborted], 0
+    jne     .llmp_code
+    xor     edi, edi                    ; stop
+    lea     rax, [rel v_stop]
+    cmp     [rel r_finish], rax
+    je      .llmp_code
+    mov     edi, 1                      ; length
+.llmp_code:
+    mov     rsi, rsp
+    call    llmp_end
+    add     rsp, 32
+    jmp     .ret
 
 ; b_usage(builder rdi): "usage":{...} object body (after "usage":)
 b_usage:
@@ -1429,6 +1510,9 @@ emit_token:
 %endif
     jne     .not_ts
     call    flush_pending
+    lea     rsi, [rel s_think_on]
+    mov     edx, 7
+    call    .marker
     mov     dword [rel in_think], 1
     mov     dword [rel strip_nl], 1
     jmp     .ret
@@ -1441,6 +1525,9 @@ emit_token:
 %endif
     jne     .bytes
     call    flush_pending
+    lea     rsi, [rel s_think_off]
+    mov     edx, 8
+    call    .marker
     mov     dword [rel in_think], 0
     mov     dword [rel strip_nl], 1
     jmp     .ret
@@ -1479,6 +1566,10 @@ emit_token:
     add     rsp, 8
     pop     r12
     pop     rbx
+    ret
+.marker:                                ; LLMP: think markers stay in the text
+    cmp     dword [rel r_proto], 0
+    jne     llmp_out
     ret
 
 ; flush_pending: an incomplete UTF-8 sequence left at a channel switch / end
@@ -1614,6 +1705,13 @@ out_piece:
 .send:
     test    r12, r12
     jz      .ret
+    cmp     dword [rel r_proto], 0
+    je      .http
+    mov     rsi, rbx
+    mov     rdx, r12
+    call    llmp_out
+    jmp     .ret
+.http:
     cmp     dword [rel r_stream], 0
     je      .collect
     lea     rdi, [rel eb]
@@ -2234,6 +2332,8 @@ cstr_len:
 section .rodata
 hexd:           db "0123456789abcdef"
 s_fffd:         db 0xEF, 0xBF, 0xBD
+s_think_on:     db "<think>"
+s_think_off:    db "</think>"
 h_clen:         db "content-length:"
 
 p_models:       db "/v1/models", 0
@@ -2361,6 +2461,7 @@ resp:           resq 3                  ; whole non-streamed response body
 eb:             resq 3                  ; one SSE event / error body
 hb:             resq 3                  ; response headers
 chd:            resq 3                  ; SSE chunk prefix with the model id
+r_proto:        resd 1                  ; 1 = the request came over LLMP
 r_stream:       resd 1
 r_usage:        resd 1
 r_think:        resd 1
