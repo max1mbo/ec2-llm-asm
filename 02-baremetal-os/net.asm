@@ -47,6 +47,7 @@ default rel
 %define RBUF_SIZE       16384
 %define TCP_MSS_MAX     1460
 %define RX_FRAME_MAX    2048
+%define PEND_MAX        128
 %define NIC_ID_ENA      7               ; shared/net/nic.asm: NIC ena, 1, 7
 %define RTO_INIT_NS     300000000
 %define RTO_MAX_NS      4000000000
@@ -217,6 +218,15 @@ net_poll:
     dec     ebx
     jnz     .lp
 .timers:
+    cmp     dword [rel pend_len], 0     ; a SYN kept during LAST_ACK (tcp_input)
+    je      .no_pend
+    cmp     dword [rel tcb_state], TCP_LISTEN
+    jne     .no_pend
+    mov     esi, [rel pend_len]
+    mov     dword [rel pend_len], 0
+    lea     rdi, [rel pend_frame]
+    call    net_input
+.no_pend:
     cmp     byte [rel tx_blocked], 0
     je      .no_retry
     mov     byte [rel tx_blocked], 0
@@ -518,10 +528,10 @@ tcp_input:
 .have_conn:
     mov     eax, [r13 + 12]
     cmp     eax, [rel tcb_rip]
-    jne     .ret
+    jne     .other
     mov     ax, [r14]
     cmp     ax, [rel tcb_rport]
-    jne     .ret
+    jne     .other
     test    ebx, F_RST
     jz      .no_rst
     call    tcb_reset
@@ -556,6 +566,47 @@ tcp_input:
     test    ebx, F_SYN
     jz      .ret
     call    send_synack                 ; retransmitted SYN
+    jmp     .ret
+.other:
+    ; A SYN of another connection. One connection at a time: while ours only
+    ; waits for the ACK of its FIN (LAST_ACK) the SYN is kept (net_poll
+    ; replays it once the TCB is back in LISTEN: the network may deliver it
+    ; before the last ACKs of the closing connection); otherwise, or with one
+    ; already kept, it is refused with a RST at once instead of being left to
+    ; the client's SYN retransmission timer.
+    mov     eax, ebx
+    and     eax, F_SYN | F_ACK | F_RST
+    cmp     eax, F_SYN
+    jne     .ret
+    cmp     dword [rel tcb_state], TCP_LAST_ACK
+    jne     .refuse
+    cmp     dword [rel pend_len], 0
+    je      .keep
+    mov     eax, [r13 + 12]             ; the kept SYN, retransmitted: keep waiting
+    cmp     eax, [rel pend_rip]
+    jne     .refuse
+    mov     ax, [r14]
+    cmp     ax, [rel pend_rport]
+    je      .ret
+    jmp     .refuse
+.keep:
+    mov     eax, [r13 + 12]
+    mov     [rel pend_rip], eax
+    mov     ax, [r14]
+    mov     [rel pend_rport], ax
+    mov     rcx, r14
+    sub     rcx, r12
+    add     ecx, r15d                   ; frame length up to the TCP segment end
+    cmp     ecx, PEND_MAX
+    ja      .refuse
+    mov     [rel pend_len], ecx
+    mov     rsi, r12
+    lea     rdi, [rel pend_frame]
+    cld
+    rep     movsb
+    jmp     .ret
+.refuse:
+    call    send_rst_syn
     jmp     .ret
 .synrcvd_ack:
     mov     eax, [rel iss]
@@ -757,6 +808,49 @@ tcp_output:
 .done:
     mov     eax, r12d
     pop     r12
+    pop     rbx
+    ret
+
+; send_rst_syn: RST|ACK to the SYN in tcp_input (frame r12, ip r13, seg r14,
+; seq r8d) without touching the connection: the TCB's peer fields are swapped
+; for the segment's around send_segment.
+send_rst_syn:
+    push    rbx
+    mov     eax, [rel tcb_rip]
+    mov     [rel rst_save], eax
+    mov     ax, [rel tcb_rport]
+    mov     [rel rst_save + 4], ax
+    mov     eax, [rel tcb_rmac]
+    mov     [rel rst_save + 6], eax
+    mov     ax, [rel tcb_rmac + 4]
+    mov     [rel rst_save + 10], ax
+    mov     eax, [rel rcv_nxt]
+    mov     [rel rst_save + 12], eax
+    mov     eax, [r13 + 12]
+    mov     [rel tcb_rip], eax
+    mov     ax, [r14]
+    mov     [rel tcb_rport], ax
+    mov     eax, [r12 + 6]
+    mov     [rel tcb_rmac], eax
+    mov     ax, [r12 + 10]
+    mov     [rel tcb_rmac + 4], ax
+    lea     eax, [r8d + 1]
+    mov     [rel rcv_nxt], eax
+    mov     edi, F_RST | F_ACK
+    xor     esi, esi
+    xor     edx, edx
+    xor     ecx, ecx
+    call    send_segment
+    mov     eax, [rel rst_save]
+    mov     [rel tcb_rip], eax
+    mov     ax, [rel rst_save + 4]
+    mov     [rel tcb_rport], ax
+    mov     eax, [rel rst_save + 6]
+    mov     [rel tcb_rmac], eax
+    mov     ax, [rel rst_save + 10]
+    mov     [rel tcb_rmac + 4], ax
+    mov     eax, [rel rst_save + 12]
+    mov     [rel rcv_nxt], eax
     pop     rbx
     ret
 
@@ -1580,6 +1674,11 @@ sbuf:           resb SBUF_SIZE
 rbuf:           resb RBUF_SIZE
 alignb 8
 rx_frame:       resb RX_FRAME_MAX       ; nic_recv copies each frame here
+pend_frame:     resb PEND_MAX           ; one SYN kept while the TCB is in LAST_ACK
+pend_len:       resd 1
+pend_rip:       resd 1
+pend_rport:     resw 1
+rst_save:       resb 16                 ; send_rst_syn: the TCB's peer fields
 rto_deadline:   resq 1
 rto_ns:         resq 1
 g_net_mode:     resd 1                  ; 0 off, 1 echo, 2 chat, 3 http
