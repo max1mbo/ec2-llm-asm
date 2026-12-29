@@ -97,6 +97,7 @@ section .text
 global tp_init
 global tp_shutdown
 global tp_run
+global tp_n_threads                     ; read by the batched attention (per-thread scratch)
 global tp_matmul_q8_0
 %if FAST_Q8
 global tp_gqa_attn
