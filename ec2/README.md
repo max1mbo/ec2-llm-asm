@@ -17,7 +17,9 @@ client    -> ssh <instance>.port0@serial-console.ec2-instance-connect.<region>.a
 greedy tokens identical to local QEMU, interactive multi-turn chat over the
 EC2 Serial Console, and **TCP/IP over ENA**: `nc <public-ip> 7777` reaches the
 model over the internet, still with no Linux inside the instance
-([TCP/IP over ENA](#tcpip-over-ena)).
+([TCP/IP over ENA](#tcpip-over-ena)). Next to HTTP there is **LLMP**, a
+minimal UDP protocol, and with `slots=N` several LLMP requests are decoded
+as one batch ([LLMP and N slots](#llmp-and-n-slots)).
 
 ## Quick start
 
@@ -289,6 +291,67 @@ What it took on `m7i-flex.large` (kernel log):
   in ~3 s (64 KiB window); chat: prefill 62 tok/s (batched, vs 29 before),
   decode ~20 tok/s on 2 vCPUs.
 
+## LLMP and N slots
+
+LLMP (`02-baremetal-os/llmp.asm`, the spec is its header; client
+`ec2/llmp.py`, stdlib only) is a request / reply protocol over UDP on
+`port= + 1` (7778), next to HTTP on the same model:
+
+- one datagram type per step: `REQ` (body fragments, in order) -> `RACK`;
+  the server streams `OUT` (raw text from the last `ACK`, up to 8 x 1400 B,
+  resent on a 200 ms RTO), the client `ACK`s what it has (it may move back to
+  resume), `END` carries the reason and usage, `CANCEL` stops it;
+- a request is named by a random 128-bit id: idempotent `REQ`, the reply
+  follows whoever sends the id last (roaming, resume), so the id is also the
+  capability to read or cancel it;
+- flow control: `credit` (free request entries) on every server packet,
+  `BUSY` with a retry time estimated from the running requests' token rate;
+  a 10 s lease drops a silent client.
+
+Network vs model (`netsplit.py`, `m7i-flex.large`, client ~27 ms away):
+one token costs 137 ms of model time either way, the rest is 56 ms over LLMP
+vs 87 ms over HTTP (no handshake); streamed tokens arrive 47.2 ms apart for
+47.0 ms of decode, jitter ~1 ms.
+
+`slots=N` (1..16, default 1): each LLMP request runs in its own KV slot (a
+block table from the shared pool plus the tokens its cache holds); a new
+request takes the free slot whose cache shares the longest prefix with its
+prompt. Each serve-loop iteration does one prefill chunk (<= 128 tokens,
+round robin) and one decode step of all decoding slots,
+`transformer_decode_batch`: the weights are streamed once for B tokens, each
+at its own position with its own KV table, attention per token over its own
+cache. HTTP requests run whole in a free slot.
+
+Throughput (`slotbench.py`, 100 tokens per client, all at once):
+
+| clients | m7i-flex.large tok/s | gain | QEMU, Ryzen 9 7900, 4 vCPU tok/s | gain |
+|---:|---:|---:|---:|---:|
+| 1 | 20.5 | 1.0x | 73 | 1.0x |
+| 2 | 20.5 | 1.0x | 67 | 0.9x |
+| 4 | 37.9 | 1.8x | 125 | 1.7x |
+| 8 | 65.6 | 3.2x | 213 | 2.9x |
+| 16 | 102.4 | 5.0x | 327 | 4.5x |
+
+Replies of 4 / 8 / 16 concurrent greedy requests are byte-identical to the
+same requests one by one (`tests/qemu/slots_test.py`, QEMU and EC2) when the
+prompts are cached the same way: a cold slot prefills the whole prompt (AMX
+from 16 tokens) and a warm one a short tail (VNNI), and greedy text can
+depend on that.
+
+Where a decode step goes (rdtsc per phase, summed over the 28 layers, EC2):
+
+| ms per step | QKV | attention | O | gate/up | down | LM head | total |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| B = 8 (VNNI) | 17.7 | 12.3 | 9.6 | 26.4 | 13.7 | 23.2 | ~104 |
+| B = 16 (AMX) | 17.6 | 25.0 | 9.9 | 26.3 | 12.9 | 22.7 | ~117 |
+
+- The batched VNNI kernel (`q8r_vnni_range`) computes 16 tokens per pass
+  whatever B is, so B = 2..16 cost the same and B = 2 gains nothing; AMX at
+  B = 16 is no faster than VNNI on 2 vCPU.
+- Attention costs ~1.5 ms per sequence per step at ~100 tokens of context
+  (f16 KV traffic) and grows with B and context; the LM head (~23 ms) is
+  shared by all B.
+
 ## Model on its own volume (NVMe)
 
 The boot image and the model are separate EBS snapshots: the AMI holds only
@@ -363,6 +426,8 @@ boots with 2 GiB; EC2 boots UEFI.
 
 - Rerun A/B on EC2 with batched prefill, on non-flex instances
   (`c7i.large` / `c7a.large`, paid plan) for stable numbers.
-- Network: several concurrent clients (with batched decode), window
-  scaling, WC mapping of the LLQ BAR, authentication / TLS before exposing
-  it beyond a single /32.
+- Batched decode: VNNI kernel variants for 4 / 8 tokens (B = 2..8), KV int8
+  (attention traffic), shared prefix blocks between slots.
+- An HTTP -> LLMP gateway in front, so OpenAI clients get the batch.
+- Network: HTTP keep-alive, window scaling, WC mapping of the LLQ BAR,
+  authentication / TLS before exposing it beyond a single /32.
