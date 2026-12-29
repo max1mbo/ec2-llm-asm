@@ -489,6 +489,8 @@ $(OS_BUILD)/tlog.o: $(SHARED_DIR)/tlog/tlog.asm | $(OS_BUILD)
 $(OS_BUILD)/tlogcmd.o: $(P2_DIR)/tlog/tlogcmd.asm $(P2_DIR)/os_constants.inc | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 
+$(OS_BUILD)/http.o: $(P2_DIR)/sched.inc   # included by http.asm
+
 $(OS_BUILD)/tlognet.o: $(P2_DIR)/tlog/tlognet.asm | $(OS_BUILD)
 	$(NASM) $(OS_AFLAGS) $< -o $@
 

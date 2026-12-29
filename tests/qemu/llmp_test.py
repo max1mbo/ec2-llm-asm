@@ -14,6 +14,7 @@ differ. Each comparison runs the request once first to warm the cache.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -42,8 +43,8 @@ def http_chat(host, b):
 
 
 class Run:
-    def __init__(self, host, serial):
-        self.host, self.serial, self.fails = host, serial, 0
+    def __init__(self, host, serial, slots=1):
+        self.host, self.serial, self.fails, self.slots = host, serial, 0, slots
 
     def log(self):
         return open(self.serial, "rb").read().decode("utf-8", "replace") if self.serial else ""
@@ -66,7 +67,7 @@ def tests(t):
     r = c.chat(sea)
     t.check("same text as HTTP", r.text == ref and r.finish == "stop",
             f"{len(r.data)} bytes, finish {r.finish}, first byte {r.t_first*1000:.0f} ms")
-    t.check("credit 1 once done", c.credit == 1)
+    t.check(f"credit {t.slots} once done", c.credit == t.slots)
 
     # 2. loss in both directions
     for loss in (0.05, 0.2, 0.4):
@@ -105,6 +106,12 @@ def tests(t):
     r = t.client().chat(body("Count from 1 to 500.", 1500), cancel_after=10)
     t.check("cancel", r.finish == "cancelled" and r.usage["completion_tokens"] < 100,
             f"{r.usage['completion_tokens']} tokens")
+
+    if t.slots > 1:                     # one request cannot fill the slots:
+        print("SKIP busy / retry / lease checks (slots > 1: tests/qemu/slots_test.py)")
+        m = http_chat(t.host, body("What is the capital of France? One sentence.", 30))
+        t.check("HTTP after LLMP", "paris" in m["content"].lower(), m["content"].strip())
+        return
 
     # 7. BUSY's retry time vs when the slot really frees (ends on max_tokens)
     t.client().chat(body("Count from 1 to 500.", 100), stop_after=10)
@@ -158,9 +165,13 @@ def tests(t):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", help="a running server (no QEMU)")
+    ap.add_argument("--cmdline", default="", help="more kernel options (QEMU), e.g. slots=4")
+    ap.add_argument("--slots", type=int, help="the server's slots= (default: from --cmdline, or 1)")
     a = ap.parse_args()
+    m = re.search(r"slots=(\d+)", a.cmdline)
+    slots = a.slots or (int(m.group(1)) if m else 1)
     if a.host:
-        t = Run(a.host, None)
+        t = Run(a.host, None, slots)
         tests(t)
         return t.fails
     if not os.path.exists(MODEL):
@@ -170,7 +181,7 @@ def main():
     serial = os.path.join(tmp, "serial.txt")
     q = subprocess.Popen(
         ["qemu-system-x86_64", "-enable-kvm", "-cpu", "host", "-m", "4G", "-smp", "4",
-         "-kernel", KERNEL, "-initrd", MODEL, "-append", "net=http ip=10.0.2.15",
+         "-kernel", KERNEL, "-initrd", MODEL, "-append", f"net=http ip=10.0.2.15 {a.cmdline}".strip(),
          "-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:7777-:7777,"
                     "hostfwd=udp:127.0.0.1:7778-:7778",
          "-device", "virtio-net-pci,netdev=n0,disable-legacy=on", "-display", "none",
@@ -184,7 +195,7 @@ def main():
         else:
             print("FAIL server did not start")
             return 1
-        t = Run("127.0.0.1", serial)
+        t = Run("127.0.0.1", serial, slots)
         tests(t)
         return t.fails
     finally:

@@ -58,6 +58,7 @@ Nitro), and the instance is terminated, which also discards its console buffer.
 | `first-boot-m7i-flex.large.txt` | COM1 log of the first successful EC2 boot |
 | `netsplit.py` | network vs model time, HTTP vs LLMP (server times from the COM1 log); `netsplit-m7i-flex.large.txt`: a run from ~27 ms away |
 | `batchscale.py` | would batched decode pay off: step time vs N (prefill of N tokens past a cached prefix, from LLMP's END); `batchscale-m7i-flex.large.txt` |
+| `slotbench.py` | LLMP throughput vs concurrent clients (`slots=`) |
 | `llmp.py` | LLMP client (UDP, stdlib only): `ec2/llmp.py HOST "prompt" [--loss 0.2]`; protocol in `02-baremetal-os/llmp.asm` |
 
 ## What Nitro looks like from a bare-metal guest
@@ -344,6 +345,7 @@ tests/qemu/hw_matrix.sh                 # TSC / APIC / ACPI bring-up matrix (stu
 tests/qemu/infer_compare.sh             # greedy tokens vs git REF: MB1, x2APIC, no PIT, UEFI disk, BIOS disk
 tests/qemu/net_test.sh                  # virtio-net: 1 MiB echo, reconnects, chat over nc
 tests/qemu/llmp_test.py                 # LLMP vs HTTP, loss up to 40%, resend, resume, busy, cancel, lease
+tests/qemu/slots_test.py --slots 4      # slots=: batched replies byte-identical to one-by-one, BUSY, chunked prefill
 # model from NVMe: the .asmbin padded to whole MiB as a raw drive, no -initrd
 cp model.asmbin /tmp/m.img && truncate -s %1M /tmp/m.img
 qemu-system-x86_64 -enable-kvm -cpu host -m 4G -smp 4 -kernel build/asm-llm-os.elf \

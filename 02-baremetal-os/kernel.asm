@@ -167,6 +167,7 @@ extern net_poll
 extern g_net_mode
 extern g_net_ip
 extern g_net_port
+extern g_slots
 extern tok_build_chat_prompt
 extern tok_build_chat_prompt_sys
 extern tok_write_stdout
@@ -3547,10 +3548,21 @@ parse_cmdline:
     lea     rsi, [rel key_port]
     call    str_eq
     test    eax, eax
-    jz      .chk_ptoks
+    jz      .chk_slots
     lea     rdi, [rel cmd_val_buf]
     call    parse_u64
     mov     [rel g_net_port], eax
+    jmp     .tok_lp
+
+.chk_slots:
+    lea     rdi, [rel cmd_key_buf]
+    lea     rsi, [rel key_slots]
+    call    str_eq
+    test    eax, eax
+    jz      .chk_ptoks
+    lea     rdi, [rel cmd_val_buf]
+    call    parse_u64
+    mov     [rel g_slots], eax
     jmp     .tok_lp
 
 .chk_ptoks:
@@ -4133,6 +4145,7 @@ msg_ud:           db "[imds] user-data: ", 0
 msg_ud_none:      db "[imds] no user-data", 10, 0
 msg_ud_noimds:    db "[imds] no instance metadata service (user-data skipped)", 10, 0
 key_port:         db "port", 0
+key_slots:        db "slots", 0
 val_echo:         db "echo", 0
 val_chat:         db "chat", 0
 val_http:         db "http", 0

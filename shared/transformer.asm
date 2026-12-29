@@ -3076,6 +3076,8 @@ transformer_forward_batch:
     shr     rcx, 1
 .fb_single:
     mov     [rel fb_items], rcx
+    cmp     qword [rel fb_dec_pos], 0   ; decode batch: every token its own
+    jne     .att_items                  ; sequence (no blocked / AMX attention)
     cmp     qword [rel ga_pair], 0
     je      .att_items
 %if HAVE_AMX
@@ -3172,7 +3174,31 @@ transformer_forward_batch:
 .layers_done:
     cmp     qword [rsp + 8], 0
     je      .done
+    cmp     qword [rel fb_dec_pos], 0
+    je      .last_only
 
+    ; 3'. Decode batch: logits of every token, fb_dec_logits + b * vocab * 4
+    mov     rax, [rbx + CTX_FINAL_NORM_PTR]
+    mov     [rel fb_w], rax
+    lea     rdi, [rel fb_norm]
+    mov     rsi, [rsp + 136]
+    call    tp_run
+%if !AVX1
+    mov     edi, [rbx + CTX_Q4_EMBED]
+    call    matmul_set_wq4
+%endif
+    mov     rdi, [rbx + CTX_LMHEAD_PTR]
+    mov     rsi, [rbx + CTX_BB_XB]
+    mov     rdx, [rsp + 152]
+    mov     rcx, [rbx + CTX_DIM]
+    mov     r8,  [rel fb_dec_logits]
+    mov     r9,  [rbx + CTX_VOCAB_SIZE]
+    shl     r9,  2
+    mov     rax, [rbx + CTX_VOCAB_SIZE]
+    call    bb_matmul
+    jmp     .done
+
+.last_only:
     ; 3. Last token only: BX[B-1] -> CTX_BUF_X, final RMSNorm + LM head
     mov     rsi, [rsp + 136]
     dec     rsi
@@ -3208,6 +3234,32 @@ transformer_forward_batch:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void transformer_decode_batch(const uint32 *tokens, const uint64 *pos,
+;                               uint64 *const *kv_tables, uint64 B,
+;                               float *logits)
+; One decode step for B (<= PREFILL_BATCH_MAX) independent sequences: token b
+; is the next token of a sequence at position pos[b] whose KV cache is mapped
+; by kv_tables[b] (each table's positions 0 .. pos[b] must be backed). The
+; weights are streamed once for all B tokens; attention is per token over its
+; own cache (the per-item path, no causal batch). Logits of token b go to
+; logits + b * vocab_size floats. Without AMX each sequence's result is
+; bit-identical to transformer_forward (the batched kernels are).
+; ----------------------------------------------------------------------------
+global transformer_decode_batch
+transformer_decode_batch:
+    sub     rsp, 8
+    mov     [rel fb_dec_pos], rsi
+    mov     [rel fb_dec_tab], rdx
+    mov     [rel fb_dec_logits], r8
+    mov     rdx, rcx                    ; B
+    xor     esi, esi                    ; pos0 (unused)
+    mov     ecx, 1                      ; logits
+    call    transformer_forward_batch
+    mov     qword [rel fb_dec_pos], 0
+    add     rsp, 8
     ret
 
 ; ----------------------------------------------------------------------------
@@ -3257,6 +3309,11 @@ fb_emb:
     shr     rcx, 1
     mov     r8,  [rel fb_pos0]
     add     r8,  r12                    ; pos0 + b
+    mov     rax, [rel fb_dec_pos]
+    test    rax, rax
+    jz      .rope
+    mov     r8,  [rax + r12*8]          ; decode batch: b's own position
+.rope:
     call    compute_rope_cs
     inc     r12
     jmp     .lp
@@ -3485,9 +3542,17 @@ fb_qk:
     mov     r15, [rbx + CTX_KV_HEAD_BYTES] ; per-kv-head stride inside a block
     mov     rcx, [rel fb_pos0]
     add     rcx, [rsp]                  ; pos
+    mov     rdi, [rbx + CTX_KV_TABLE]
+    mov     rax, [rel fb_dec_pos]
+    test    rax, rax
+    jz      .seq
+    mov     rdx, [rsp]
+    mov     rcx, [rax + rdx*8]          ; decode batch: b's own position
+    mov     rdi, [rel fb_dec_tab]
+    mov     rdi, [rdi + rdx*8]          ; ... and KV table
+.seq:
     mov     rdx, rcx
     shr     rdx, KV_BLOCK_SHIFT
-    mov     rdi, [rbx + CTX_KV_TABLE]
     mov     rdi, [rdi + rdx*8]          ; physical block
     add     rdi, [rel fb_kv]            ; + layer_off
     and     ecx, KV_BLOCK_MASK
@@ -3957,9 +4022,18 @@ fb_attn:
     imul    rax, r14
     add     rax, [rbx + CTX_BB_ATT]
     mov     [rsp + 8], rax              ; attention output of b
-    mov     rdi, [rel fb_kv]
+    mov     rax, [rbx + CTX_KV_TABLE]
     mov     rsi, [rel fb_pos0]
     add     rsi, r14                    ; pos0 + b
+    mov     rcx, [rel fb_dec_pos]
+    test    rcx, rcx
+    jz      .seq
+    mov     rsi, [rcx + r14*8]          ; decode batch: b's own position
+    mov     rax, [rel fb_dec_tab]
+    mov     rax, [rax + r14*8]          ; ... and KV table
+.seq:
+    mov     [rsp + 24], rax
+    mov     rdi, [rel fb_kv]
     mov     rdx, [rel fb_packed]
     mov     rcx, r15
     lea     r8,  [r15 + 1]
@@ -4306,7 +4380,7 @@ deltanet_heads_range:
     and     eax, KV_BLOCK_MASK
     imul    rax, rbp
     shr     rdx, KV_BLOCK_SHIFT
-    mov     rsi, [rbx + CTX_KV_TABLE]
+    mov     rsi, [rsp + 96]
     mov     rsi, [rsi + rdx*8]
     add     rsi, r13
     add     rsi, rax
@@ -4337,7 +4411,7 @@ deltanet_heads_range:
 ; to CTX_BUF_ATT_OUT, scores in CTX_BUF_ATT_SCR (a row per query head, so
 ; items of one token can run on any threads).
 ;
-; gqa_attn_range_x: same, r9 = {q, out, scores}: q / output of one token of a
+; gqa_attn_range_x: same, r9 = {q, out, scores, KV table}: q / output of one token of a
 ; batch and a 2-row score buffer of the calling thread (batched prefill runs
 ; items of several tokens at once, so per-head score rows would collide).
 ; ----------------------------------------------------------------------------
@@ -4355,6 +4429,8 @@ gqa_attn_range_x:
     mov     [rsp + 72], rax             ; output base
     mov     rax, [r9 + 16]
     mov     [rsp + 80], rax             ; scores
+    mov     rax, [r9 + 24]
+    mov     [rsp + 96], rax             ; KV block table
     mov     qword [rsp + 88], 0         ; the same rows for every item
     jmp     gqa_attn_range.common
 
@@ -4376,6 +4452,8 @@ gqa_attn_range:
     mov     r9, [rax + CTX_MAX_SEQ]
     shl     r9, 2
     mov     [rsp + 88], r9              ; a score row per query head
+    mov     r9, [rax + CTX_KV_TABLE]
+    mov     [rsp + 96], r9              ; KV block table (g_ctx's)
 .common:
     ; [rsp + 0]  = layer_off
     ; [rsp + 8]  = pos
@@ -4386,6 +4464,7 @@ gqa_attn_range:
     ; [rsp + 40] = head (pair items), [rsp + 48] / [rsp + 56] = scores of h + 1 / h
     ; [rsp + 64] = q base, [rsp + 72] = output base, [rsp + 80] = scores,
     ; [rsp + 88] = score row stride per head (0: one buffer for all items)
+    ; [rsp + 96] = KV block table
 
     mov     [rsp + 0], rdi
     mov     [rsp + 8], rsi
@@ -4435,7 +4514,7 @@ gqa_attn_range:
     ja      .sc_done
     test    ecx, KV_BLOCK_MASK
     jnz     .sc_same_blk
-    mov     rax, [rbx + CTX_KV_TABLE]
+    mov     rax, [rsp + 96]
     mov     rdx, rcx
     shr     rdx, KV_BLOCK_SHIFT
     mov     r15, [rax + rdx*8]
@@ -4498,7 +4577,7 @@ gqa_attn_range:
     ja      .h_next
     test    ecx, KV_BLOCK_MASK
     jnz     .v_same_blk
-    mov     rax, [rbx + CTX_KV_TABLE]
+    mov     rax, [rsp + 96]
     mov     rdx, rcx
     shr     rdx, KV_BLOCK_SHIFT
     mov     r15, [rax + rdx*8]
@@ -4557,7 +4636,7 @@ gqa_attn_range:
     ja      .p_soft
     test    ecx, KV_BLOCK_MASK
     jnz     .p_sc_same_blk
-    mov     rax, [rbx + CTX_KV_TABLE]
+    mov     rax, [rsp + 96]
     mov     rdx, rcx
     shr     rdx, KV_BLOCK_SHIFT
     mov     r15, [rax + rdx*8]
@@ -4645,7 +4724,7 @@ gqa_attn_range:
 .p_vt:
     test    ecx, KV_BLOCK_MASK
     jnz     .p_vt_same_blk
-    mov     rax, [rbx + CTX_KV_TABLE]
+    mov     rax, [rsp + 96]
     mov     rdx, rcx
     shr     rdx, KV_BLOCK_SHIFT
     mov     r9, [rax + rdx*8]
@@ -4794,6 +4873,9 @@ fb_src:     resq 1
 fb_sstride: resq 1
 fb_K:       resq 1
 fb_groups:  resq 1
+fb_dec_pos: resq 1                      ; decode batch: uint64 pos[B] (0: prefill)
+fb_dec_tab: resq 1                      ; decode batch: KV table per token
+fb_dec_logits: resq 1                   ; decode batch: logits [B][vocab]
 scrq_failed: resd 1
 %endif
 %if SSE2 == 0

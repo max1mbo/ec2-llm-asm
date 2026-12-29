@@ -66,6 +66,7 @@ extern opt_think
 extern opt_temp
 extern llmp_init
 extern llmp_take
+extern llmp_select
 extern llmp_out
 extern llmp_alive
 extern llmp_end
@@ -73,6 +74,7 @@ extern llmp_error
 extern llmp_finish
 
 global http_serve
+global g_slots
 
 %define REQ_MAX     (1 << 20)           ; request (headers + body)
 %define OUT_CAP     (1 << 20)           ; content / reasoning of a non-streamed reply
@@ -108,15 +110,26 @@ http_serve:
 .loop:
     call    check_reboot_key
     call    net_poll
-    call    llmp_take                   ; a complete LLMP request?
+    call    free_slot                   ; LLMP: a complete request and a slot?
     test    rax, rax
-    jz      .tcp
+    jz      .step
+    call    llmp_take
+    test    rax, rax
+    jz      .step
+    mov     [rel cur_req], rcx
     mov     dword [rel r_proto], 1
+    mov     dword [rel admitted], 0
     mov     rsi, rax
     call    http_chat                   ; rdx = body length
-    call    llmp_finish                 ; (no-op unless it ended without END)
+    cmp     dword [rel admitted], 0
+    jne     .taken
+    call    llmp_finish                 ; failed without END: give it one
+.taken:
     mov     dword [rel r_proto], 0
     jmp     .loop
+.step:
+    call    sched_step                  ; one prefill chunk, one decode step
+    mov     [rel busy], eax
 .tcp:
     call    tcp_take_new_conn
     test    eax, eax
@@ -140,6 +153,8 @@ http_serve:
     call    tcp_close
     jmp     .loop
 .idle:
+    cmp     dword [rel busy], 0
+    jne     .loop                       ; slots are generating
     call    cpu_idle                    ; halt until a frame (or the timer)
     jmp     .loop
 
@@ -223,7 +238,7 @@ http_init:
     mov     edi, 1
     lea     rsi, [rel m_ready4]
     call    write_cstr
-    call    llmp_init
+    call    sched_init                  ; slots, then llmp_init
     pop     rbx
     ret
 .alloc:                                 ; rdi = size -> rax, halts on OOM
@@ -721,7 +736,12 @@ http_chat:
     je      .too_long
     test    rax, rax
     jle     .bad_messages
-    call    generate
+    cmp     dword [rel r_proto], 0
+    jne     .admit
+    call    http_generate               ; HTTP: now, in a free slot
+    jmp     .done
+.admit:
+    call    sched_admit                 ; LLMP: a slot runs it (sched_step)
     jmp     .done
 .no_messages:
     lea     rdi, [rel st_400]
@@ -1196,15 +1216,6 @@ generate:
     mov     [rel in_think], eax
     mov     [rel strip_nl], eax
     mov     dword [rel aborted], 0
-    cmp     dword [rel r_proto], 0
-    je      .sse
-    test    eax, eax                    ; LLMP: the prompt opened <think>
-    jz      .first
-    lea     rsi, [rel s_think_on]
-    mov     edx, 7
-    call    llmp_out
-    jmp     .first
-.sse:
     cmp     dword [rel r_stream], 0
     je      .first
     lea     rdi, [rel hb]
@@ -1237,15 +1248,7 @@ generate:
     mov     rdi, r14
     call    emit_token
     inc     r15
-    cmp     dword [rel r_proto], 0
-    je      .tcp_alive
-    mov     rdi, r15
-    mov     rsi, [rel r_maxnew]
-    call    llmp_alive                  ; polls, sends the new bytes
-    jmp     .alive
-.tcp_alive:
     call    tcp_is_open
-.alive:
     test    eax, eax
     jz      .abort
     cmp     r15, [rel r_maxnew]
@@ -1281,8 +1284,6 @@ generate:
     call    timer_ns
     mov     [rel t_end], rax
     call    log_chat
-    cmp     dword [rel r_proto], 0
-    jne     .llmp_end
     cmp     dword [rel aborted], 0
     jne     .ret
     cmp     dword [rel r_stream], 0
@@ -1374,39 +1375,6 @@ generate:
     pop     rbp
     pop     rbx
     ret
-.llmp_end:
-    ; END: finish code, then prompt / cached / generated tokens, prefill and
-    ; decode ms
-    sub     rsp, 32
-    mov     rax, [rel tok_n]
-    mov     [rsp], eax
-    mov     rax, [rel r_cached]
-    mov     [rsp + 4], eax
-    mov     [rsp + 8], r15d
-    mov     rax, [rel t_prefill]
-    sub     rax, [rel t_start]
-    xor     edx, edx
-    mov     ecx, 1000000
-    div     rcx
-    mov     [rsp + 12], eax
-    mov     rax, [rel t_end]
-    sub     rax, [rel t_prefill]
-    xor     edx, edx
-    div     rcx
-    mov     [rsp + 16], eax
-    mov     edi, 3                      ; cancelled
-    cmp     dword [rel aborted], 0
-    jne     .llmp_code
-    xor     edi, edi                    ; stop
-    lea     rax, [rel v_stop]
-    cmp     [rel r_finish], rax
-    je      .llmp_code
-    mov     edi, 1                      ; length
-.llmp_code:
-    mov     rsi, rsp
-    call    llmp_end
-    add     rsp, 32
-    jmp     .ret
 
 ; b_usage(builder rdi): "usage":{...} object body (after "usage":)
 b_usage:
@@ -1751,6 +1719,8 @@ out_piece:
     pop     r12
     pop     rbx
     ret
+
+%include "sched.inc"
 
 ; ============================================================================
 ; Builders {base, len, cap}: writes past cap are dropped
@@ -2464,6 +2434,9 @@ eb:             resq 3                  ; one SSE event / error body
 hb:             resq 3                  ; response headers
 chd:            resq 3                  ; SSE chunk prefix with the model id
 r_proto:        resd 1                  ; 1 = the request came over LLMP
+admitted:       resd 1                  ; sched_admit took it
+g_slots:        resd 1                  ; slots= (sched.inc), 0 = 1
+busy:           resd 1                  ; sched_step did work
 r_stream:       resd 1
 r_usage:        resd 1
 r_think:        resd 1
