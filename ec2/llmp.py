@@ -10,6 +10,7 @@ to see how the protocol repairs them.
 """
 import argparse
 import json
+import os
 import random
 import socket
 import struct
@@ -17,14 +18,40 @@ import sys
 import time
 
 T_REQ, T_RACK, T_OUT, T_ACK, T_END, T_CANCEL, T_BUSY = range(1, 8)
-VER = 1
-HDR = struct.Struct("<BBHIII")          # type, version, code, id, off, aux
+VER = 2
+HDR = struct.Struct("<BBHIIHH16s")      # type, version, code, off, aux, credit, 0, id
 DATA_MAX = 1400
 FINISH = {0: "stop", 1: "length", 2: "error", 3: "cancelled", 4: "client gone"}
 
 
 class Busy(Exception):
-    pass
+    def __init__(self, reason, retry_ms=0):
+        super().__init__(f"{reason}, retry in {retry_ms} ms")
+        self.reason, self.retry_ms = reason, retry_ms
+
+
+def as_id(rid):
+    """int (tests) or 16 bytes -> the 16-byte id; None -> 128 random bits"""
+    if rid is None:
+        return os.urandom(16)
+    if isinstance(rid, int):
+        return rid.to_bytes(16, "little")
+    assert len(rid) == 16
+    return bytes(rid)
+
+
+def pack(typ, rid, off=0, aux=0, code=0, data=b""):
+    return HDR.pack(typ, VER, code, off, aux, 0, 0, rid) + data
+
+
+def unpack(pkt):
+    """-> (type, code, id, off, aux, credit, data) or None"""
+    if len(pkt) < HDR.size:
+        return None
+    typ, ver, code, off, aux, credit, _, rid = HDR.unpack_from(pkt)
+    if ver != VER:
+        return None
+    return typ, code, rid, off, aux, credit, pkt[HDR.size:]
 
 
 class Reply:
@@ -53,6 +80,7 @@ class Client:
         self.rng = random.Random(seed)
         self.timeout = timeout
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.credit = None              # from the last server packet
 
     def close(self):
         self.sock.close()
@@ -62,7 +90,7 @@ class Client:
         if self.loss and self.rng.random() < self.loss:
             r.dropped += 1
             return
-        self.sock.sendto(HDR.pack(typ, VER, code, rid, off, aux) + data, self.addr)
+        self.sock.sendto(pack(typ, rid, off, aux, code, data), self.addr)
 
     def _recv(self, r, wait):
         self.sock.settimeout(max(wait, 0.001))
@@ -74,12 +102,10 @@ class Client:
         if self.loss and self.rng.random() < self.loss:
             r.dropped += 1
             return None
-        if len(pkt) < HDR.size:
-            return None
-        typ, ver, code, rid, off, aux = HDR.unpack_from(pkt)
-        if ver != VER:
-            return None
-        return typ, code, rid, off, aux, pkt[HDR.size:]
+        m = unpack(pkt)
+        if m:
+            self.credit = m[5]
+        return m
 
     def chat(self, body, rid=None, on_data=None, stop_after=None, cancel_after=None,
              resume=False):
@@ -92,7 +118,7 @@ class Client:
         """
         if isinstance(body, dict):
             body = json.dumps(body).encode()
-        rid = rid if rid is not None else random.getrandbits(32)
+        rid = as_id(rid)
         r = Reply()
         t0 = time.monotonic()
         deadline = t0 + self.timeout
@@ -110,7 +136,7 @@ class Client:
                 if not m or m[2] != rid:
                     continue
                 if m[0] == T_BUSY:
-                    raise Busy("too large" if m[1] == 1 else "slot taken")
+                    raise Busy("too large" if m[1] == 1 else "slot taken", m[4])
                 if m[0] == T_RACK:
                     have = max(have, m[3]) if not resume else m[3]
                     if have >= len(body):
@@ -134,7 +160,7 @@ class Client:
             m = self._recv(r, self.KEEPALIVE - (now - last_ack))
             if not m or m[2] != rid:
                 continue
-            typ, code, _, off, aux, data = m
+            typ, code, _, off, aux, _, data = m
             if typ == T_OUT:
                 if off <= got < off + len(data):
                     new = data[got - off:]
@@ -169,7 +195,7 @@ class Client:
                 self._send(r, T_ACK, rid, got, code=1)
                 return r
             elif typ == T_BUSY:
-                raise Busy("slot taken")
+                raise Busy("slot taken", aux)
 
 
 def main():

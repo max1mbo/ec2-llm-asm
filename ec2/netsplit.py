@@ -85,9 +85,9 @@ def llmp_empty(host):
     """REQ "{}" -> RACK (one RTT), then END with an error (parse, no model)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(2)
-    rid = random.getrandbits(32)
+    rid = llmp.as_id(None)
     t = time.monotonic()
-    s.sendto(llmp.HDR.pack(llmp.T_REQ, 1, 0, rid, 0, 2) + b"{}", (host, UDP_PORT))
+    s.sendto(llmp.pack(llmp.T_REQ, rid, 0, 2, data=b"{}"), (host, UDP_PORT))
     t_rack = t_end = None
     while t_end is None:
         pkt, _ = s.recvfrom(2048)
@@ -96,7 +96,7 @@ def llmp_empty(host):
             t_rack = time.monotonic() - t
         elif typ == llmp.T_END:
             t_end = time.monotonic() - t
-            s.sendto(llmp.HDR.pack(llmp.T_ACK, 1, 1, rid, 0, 0), (host, UDP_PORT))
+            s.sendto(llmp.pack(llmp.T_ACK, rid, code=1), (host, UDP_PORT))
     s.close()
     return t_rack, t_end
 

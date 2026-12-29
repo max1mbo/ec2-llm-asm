@@ -8,12 +8,17 @@
 ; server keeps all of it, so the client can lose packets, go silent, or come
 ; back from another address and continue from any offset.
 ;
-; Port: port= + 1 (default 7778). All fields little-endian. Header, 16 bytes:
+; Port: port= + 1 (default 7778). All fields little-endian. Header, 32 bytes:
 ;
-;   0  u8  type      4  u32 id     (chosen by the client, names the request)
-;   1  u8  version 1 8  u32 off
-;   2  u16 code      12 u32 aux
-;   16 ..  data      (at most DATA_MAX bytes)
+;   0  u8  type        8  u32 aux
+;   1  u8  version 2   12 u16 credit  (S->C: requests the server would take now)
+;   2  u16 code        14 u16 0
+;   4  u32 off         16 id[16]      (chosen by the client, names the request)
+;   32 ..  data        (at most DATA_MAX bytes)
+;
+; The id is opaque to the server: 128 random bits, or a keyed hash of the body
+; and a seed, for a client that wants a retry after a crash to find its reply.
+; It is also the capability: whoever sends the current id is the peer.
 ;
 ;   REQ    C->S  off = byte offset of data in the body, aux = body length.
 ;                The body is the JSON of POST /v1/chat/completions (stream is
@@ -34,7 +39,10 @@
 ;                ACK with bit 0 and off == final length.
 ;   CANCEL C->S  stop the request (END code 3).
 ;   BUSY   S->C  another request has the one slot (code 0), or the body is too
-;                large (code 1). Nothing is queued: the client retries later.
+;                large (code 1). aux = retry in ms: the server's estimate of
+;                when the slot frees (tokens left x the current decode time).
+;                Nothing is queued: the client retries then (credit says the
+;                same on every packet, so a gateway sends only when it is 1).
 ;
 ; A REQ with the id of the current or last request never starts it again: it
 ; gets RACK, and the reply (from the offset of the next ACK) - so a resend
@@ -56,8 +64,8 @@ default rel
 %define T_CANCEL    6
 %define T_BUSY      7
 
-%define VER         1
-%define HDR         16
+%define VER         2
+%define HDR         32
 %define DATA_MAX    1400
 %define BURST       8
 %define IN_MAX      (1 << 20)
@@ -157,7 +165,7 @@ llmp_input:
     mov     [rel src_peer + 10], ax
     call    timer_ns
     mov     r15, rax                    ; now
-    mov     r13d, [rbx + 4]             ; id
+    lea     r13, [rbx + 16]             ; id
     movzx   eax, byte [rbx]
     cmp     eax, T_REQ
     je      .req
@@ -171,20 +179,23 @@ llmp_input:
     mov     eax, [rel phase]
     cmp     eax, P_IDLE
     je      .new
-    cmp     r13d, [rel cur_id]
+    call    id_is_cur
     je      .same
-    cmp     eax, P_DONE
+    cmp     dword [rel phase], P_DONE
     je      .new
     xor     esi, esi                    ; the slot is taken
     jmp     .busy
 .new:
-    mov     eax, [rbx + 12]             ; body length
+    mov     eax, [rbx + 8]              ; body length
     test    eax, eax
     jz      .too_large
     cmp     eax, IN_MAX
     ja      .too_large
     mov     [rel in_total], eax
-    mov     [rel cur_id], r13d
+    mov     rax, [r13]
+    mov     [rel cur_id], rax
+    mov     rax, [r13 + 8]
+    mov     [rel cur_id + 8], rax
     xor     eax, eax
     mov     [rel in_len], eax
     mov     [rel out_len], eax
@@ -193,13 +204,14 @@ llmp_input:
     mov     [rel err_len], eax
     mov     [rel last_tx], rax
     mov     [rel flags], eax            ; end_new, end_acked, cancel, gone
+    mov     [rel tok_ns], rax
     mov     dword [rel phase], P_RECV
 .same:
     call    adopt_peer
     mov     [rel last_heard], r15
     cmp     dword [rel phase], P_RECV
     jne     .rack
-    mov     eax, [rbx + 8]
+    mov     eax, [rbx + 4]                  ; off
     cmp     eax, [rel in_len]
     jne     .rack                       ; out of order: RACK says where we are
     lea     ecx, [r12d - HDR]
@@ -222,7 +234,7 @@ llmp_input:
 .rack:
     mov     edi, T_RACK
     xor     esi, esi
-    mov     edx, [rel cur_id]
+    lea     rdx, [rel cur_id]
     mov     ecx, [rel in_len]
     mov     r8d, [rel in_total]
     call    pkt_hdr
@@ -233,10 +245,15 @@ llmp_input:
 .too_large:
     mov     esi, 1
 .busy:
+    push    rsi
+    sub     rsp, 8
+    call    retry_ms
+    add     rsp, 8
+    pop     rsi
+    mov     r8d, eax
     mov     edi, T_BUSY
-    mov     edx, r13d
+    mov     rdx, r13
     xor     ecx, ecx
-    xor     r8d, r8d
     call    pkt_hdr
     lea     rdi, [rel src_peer]
     mov     esi, HDR
@@ -244,13 +261,13 @@ llmp_input:
     jmp     .done
 
 .ack:
-    cmp     r13d, [rel cur_id]
+    call    id_is_cur
     jne     .done
     cmp     dword [rel phase], P_IDLE
     je      .done
     call    adopt_peer
     mov     [rel last_heard], r15
-    mov     eax, [rbx + 8]
+    mov     eax, [rbx + 4]                  ; off
     cmp     eax, [rel out_len]
     ja      .done
     mov     ecx, [rel acked]
@@ -274,7 +291,7 @@ llmp_input:
     jmp     .done
 
 .cancel:
-    cmp     r13d, [rel cur_id]
+    call    id_is_cur
     jne     .done
     call    adopt_peer
     mov     [rel last_heard], r15
@@ -300,6 +317,42 @@ llmp_input:
     pop     r12
     pop     rbx
 .ret:
+    ret
+
+; id_is_cur: ZF = the id at r13 is the current request's
+id_is_cur:
+    mov     rax, [r13]
+    cmp     rax, [rel cur_id]
+    jne     .ret
+    mov     rax, [r13 + 8]
+    cmp     rax, [rel cur_id + 8]
+.ret:
+    ret
+
+; retry_ms -> eax: when the slot is expected to free, 20 .. 10000 ms
+retry_ms:
+    mov     eax, 1000                   ; not decoding yet: no estimate
+    cmp     dword [rel phase], P_RUN
+    jne     .ret
+    mov     rax, [rel tok_ns]
+    test    rax, rax
+    jz      .unknown
+    mov     ecx, [rel tok_left]
+    imul    rax, rcx
+    xor     edx, edx
+    mov     ecx, 1000000
+    div     rcx
+    cmp     eax, 20
+    jae     .hi
+    mov     eax, 20
+.hi:
+    cmp     eax, 10000
+    jbe     .ret
+    mov     eax, 10000
+.ret:
+    ret
+.unknown:
+    mov     eax, 1000
     ret
 
 ; adopt_peer: peer = src_peer (whoever sent the last packet of this request)
@@ -381,7 +434,7 @@ pump:
     mov     [rsp], eax
     mov     edi, T_OUT
     xor     esi, esi
-    mov     edx, [rel cur_id]
+    lea     rdx, [rel cur_id]
     mov     ecx, ebx
     mov     r8d, [rel out_len]
     call    pkt_hdr
@@ -416,7 +469,7 @@ pump:
     mov     byte [rel end_new], 0
     mov     edi, T_END
     mov     esi, [rel end_code]
-    mov     edx, [rel cur_id]
+    lea     rdx, [rel cur_id]
     mov     ecx, [rel out_len]
     xor     r8d, r8d
     call    pkt_hdr
@@ -439,15 +492,27 @@ pump:
     pop     rbx
     ret
 
-; pkt_hdr(type edi, code esi, id edx, off ecx, aux r8d) -> rdi = pkt + HDR
+; pkt_hdr(type edi, code esi, id ptr rdx, off ecx, aux r8d) -> rdi = pkt + HDR
 pkt_hdr:
     lea     rax, [rel pkt]
     mov     [rax], dil
     mov     byte [rax + 1], VER
     mov     [rax + 2], si
-    mov     [rax + 4], edx
-    mov     [rax + 8], ecx
-    mov     [rax + 12], r8d
+    mov     [rax + 4], ecx
+    mov     [rax + 8], r8d
+    xor     ecx, ecx                    ; credit: 1 when the slot is free
+    cmp     dword [rel phase], P_IDLE
+    je      .free
+    cmp     dword [rel phase], P_DONE
+    jne     .credit
+.free:
+    inc     ecx
+.credit:
+    mov     [rax + 12], ecx             ; credit, 0
+    mov     rcx, [rdx]
+    mov     [rax + 16], rcx
+    mov     rcx, [rdx + 8]
+    mov     [rax + 24], rcx
     lea     rdi, [rax + HDR]
     ret
 
@@ -487,10 +552,28 @@ llmp_out:
     rep     movsb
     ret
 
-; int llmp_alive(void) -> eax = 0 when the client cancelled or went silent.
-; Polls the network and sends what is new: call once per generated token.
+; int llmp_alive(generated rdi, max new rsi) -> eax = 0 when the client
+; cancelled or went silent. Polls the network and sends what is new: call once
+; per generated token. The counts feed BUSY's retry estimate.
 llmp_alive:
     sub     rsp, 8
+    mov     rax, rsi
+    sub     rax, rdi
+    mov     [rel tok_left], eax
+    mov     [rsp], rdi
+    call    timer_ns
+    mov     rdi, [rsp]
+    cmp     rdi, 1
+    ja      .rate
+    mov     [rel t_tok1], rax           ; first token: start the clock
+    jmp     .poll
+.rate:
+    sub     rax, [rel t_tok1]
+    dec     rdi
+    xor     edx, edx
+    div     rdi
+    mov     [rel tok_ns], rax           ; mean ns per token so far
+.poll:
     call    net_poll
     call    pump
     xor     eax, eax
@@ -566,10 +649,13 @@ in_buf:         resq 1
 out_buf:        resq 1
 last_heard:     resq 1
 last_tx:        resq 1
+cur_id:         resq 2
+tok_ns:         resq 1
+t_tok1:         resq 1
+tok_left:       resd 1
 src_peer:       resb PEER_SZ
 peer:           resb PEER_SZ
 phase:          resd 1
-cur_id:         resd 1
 in_len:         resd 1
 in_total:       resd 1
 out_len:        resd 1

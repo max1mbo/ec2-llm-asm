@@ -1239,6 +1239,8 @@ generate:
     inc     r15
     cmp     dword [rel r_proto], 0
     je      .tcp_alive
+    mov     rdi, r15
+    mov     rsi, [rel r_maxnew]
     call    llmp_alive                  ; polls, sends the new bytes
     jmp     .alive
 .tcp_alive:

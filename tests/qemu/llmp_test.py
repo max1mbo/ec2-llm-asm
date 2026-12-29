@@ -62,9 +62,11 @@ def tests(t):
     # 1. same bytes as HTTP (cache warmed with this prompt)
     http_chat(t.host, sea)
     ref = http_chat(t.host, sea)["content"]
-    r = t.client().chat(sea)
+    c = t.client()
+    r = c.chat(sea)
     t.check("same text as HTTP", r.text == ref and r.finish == "stop",
             f"{len(r.data)} bytes, finish {r.finish}, first byte {r.t_first*1000:.0f} ms")
+    t.check("credit 1 once done", c.credit == 1)
 
     # 2. loss in both directions
     for loss in (0.05, 0.2, 0.4):
@@ -104,15 +106,35 @@ def tests(t):
     t.check("cancel", r.finish == "cancelled" and r.usage["completion_tokens"] < 100,
             f"{r.usage['completion_tokens']} tokens")
 
-    # 7. slot taken -> BUSY; silent client -> LEASE frees the slot
+    # 7. BUSY's retry time vs when the slot really frees (ends on max_tokens)
+    t.client().chat(body("Count from 1 to 500.", 100), stop_after=10)
+    try:
+        t.client(timeout=5).chat(sea)
+        est = None
+    except llmp.Busy as e:
+        est = e.retry_ms / 1000
+    t1 = time.monotonic()
+    while True:
+        try:
+            t.client(timeout=20).chat(body("Hi", 1))
+            break
+        except llmp.Busy:
+            time.sleep(0.02)
+    real = time.monotonic() - t1
+    t.check("retry estimate", est is not None and 0.6 * real <= est <= 1.6 * real + 0.1,
+            f"estimate {est} s, slot freed after {real:.2f} s" if est else "not busy")
+
+    # 8. slot taken -> BUSY; silent client -> LEASE frees the slot
     t0 = time.monotonic()
     t.client().chat(body("Count from 1 to 2000.", 1900), rid=3003, stop_after=5)
     try:
         t.client(timeout=5).chat(sea)
-        busy = False
-    except llmp.Busy:
-        busy = True
-    t.check("busy while another request runs", busy)
+        busy = None
+    except llmp.Busy as e:
+        busy = e
+    t.check("busy while another request runs, with a retry time",
+            busy is not None and 20 <= busy.retry_ms <= 10000,
+            f"retry in {busy.retry_ms} ms" if busy else "not busy")
     r = None
     while time.monotonic() - t0 < 40:
         time.sleep(1)
@@ -126,7 +148,7 @@ def tests(t):
     t.check("silent client released (lease)", r is not None and r.finish == "stop" and gone,
             f"slot free {t_try - t0:.1f} s after the client went silent (LEASE 10 s)")
 
-    # 8. HTTP still works
+    # 9. HTTP still works
     m = http_chat(t.host, body("What is the capital of France? One sentence.", 30))
     t.check("HTTP after LLMP", "paris" in m["content"].lower(), m["content"].strip())
 
