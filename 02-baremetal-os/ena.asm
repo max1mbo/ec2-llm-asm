@@ -17,12 +17,14 @@
 ;     inlined packet) when supported; newer hardware requires them.
 ;     Otherwise host-memory TX descriptors.
 ;
-;   int  ena_init(void)                 -> 0 ok, < 0 not found / failed
-;   int  ena_tx(const void *frame, len) -> 0 ok, -1 ring full
-;   (rax = frame or 0, edx = len) ena_rx_poll(void)
-;   void ena_rx_release(void)
-;   int  ena_irq_arm(void)              -> -1 frames waiting, 1 armed, 0 no IRQ
+;   A shared/net/nic.asm driver (table row "NIC ena", nic_type NIC_ID_ENA):
+;   int  ena_init(uint32 tsc_mhz)       -> 0 ok, < 0 not found / failed
+;   int  ena_link(void)                 -> 1 (Nitro has no link state to read)
+;   int  ena_send(const void *frame, uint32 len) -> 0 ok, -1 ring full
+;   int  ena_recv(void *buf, uint32 max) -> frame length (cut to max), 0 none
 ;   uint8 ena_mac[6]
+;   Beyond the nic.asm interface (callers check nic_type first):
+;   int  ena_irq_arm(void)              -> -1 frames waiting, 1 armed, 0 no IRQ
 ; ============================================================================
 
 bits 64
@@ -79,9 +81,9 @@ extern write_hex64_raw
 section .text
 
 global ena_init
-global ena_tx
-global ena_rx_poll
-global ena_rx_release
+global ena_link
+global ena_send
+global ena_recv
 global ena_mac
 global ena_irq_arm
 
@@ -866,6 +868,36 @@ ena_rx_poll:
 ena_rx_release:
     jmp     ena_refill_rx
 
+ena_link:
+    mov     eax, 1
+    ret
+
+; int ena_recv(void *buf rdi, uint32 max esi) -> eax = length, 0 = none.
+; Copies the next frame out of its ring buffer and gives the buffer back.
+ena_recv:
+    mov     r10, rdi
+    mov     r11d, esi
+    call    ena_rx_poll
+    test    rax, rax
+    jz      .none
+    mov     ecx, edx
+    cmp     ecx, r11d
+    jbe     .copy
+    mov     ecx, r11d
+.copy:
+    push    rcx
+    mov     rsi, rax
+    mov     rdi, r10
+    cld
+    rep     movsb
+    call    ena_rx_release
+    pop     rax
+    ret
+.none:
+    xor     eax, eax
+    ret
+
+
 ; Internal: reap TX completions
 ena_poll_tx:
 .lp:
@@ -895,8 +927,9 @@ ena_poll_tx:
 .ret:
     ret
 
-; int ena_tx(const void *frame rdi, uint64 len rsi) -> eax 0 / -1
-ena_tx:
+; int ena_send(const void *frame rdi, uint32 len esi) -> eax 0 / -1
+ena_send:
+    mov     esi, esi
     push    rbx
     push    r12
     push    r13

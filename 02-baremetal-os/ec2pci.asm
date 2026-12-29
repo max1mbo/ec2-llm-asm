@@ -1,9 +1,9 @@
 ; ============================================================================
-; os/pci.asm — PCI configuration space, device scan, BARs, MMIO mapping
+; ec2pci.asm — PCI helpers for ENA and NVMe (EC2 fork; NIC drivers use shared/pci)
 ;
 ;   - Config access via mechanism #1 (I/O 0xCF8 / 0xCFC), 256-byte space:
 ;     enough for the standard header and the capability lists used by
-;     virtio-net and ENA. bdf = bus << 8 | dev << 3 | fn.
+;     ENA and NVMe. bdf = bus << 8 | dev << 3 | fn.
 ;   - pci_find(vendor, device_mask...) scans buses 0..PCI_MAX_BUS.
 ;   - pci_bar_sz(bdf, idx) decodes 32/64-bit memory BARs (base + size).
 ;   - mmio_map(phys, size, attr) remaps the 2 MiB pages covering an MMIO

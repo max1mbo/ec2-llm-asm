@@ -113,6 +113,9 @@ NIC e1000, 1, 2
 NIC rtl8139, 1, 3
 NIC vnet, 1, 4
 NIC i219, 1, 6                          ; Intel I217 / I218 / I219 (drivers/i219.asm)
+%ifdef NIC_ENA
+NIC ena, 1, 7                           ; Amazon ENA, EC2 Nitro (02-baremetal-os/ena.asm, EC2 fork)
+%endif
 NIC usbnic, 0, 5
 nic_drivers_end:
 

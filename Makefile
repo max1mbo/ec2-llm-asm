@@ -110,7 +110,7 @@ NET ?= 0
 NIC_LOG ?= 0
 KVM_IDLE ?= 0
 ifeq ($(NET),1)
-$(error EC2 fork: its own PCI / virtio-net / ENA / TCP stack is always linked; upstream NET=1 is not supported)
+$(error EC2 fork: shared/net drivers are always linked, with the fork's TCP / HTTP stack in place of netstack / dhcp / netcmd; NET=1 is not supported)
 endif
 ifneq ($(KVM_IDLE),0)
 $(error EC2 fork: idle cores halt with the fork's wake-IPI / LAPIC-timer code; upstream KVM_IDLE=1 is not supported)
@@ -222,7 +222,7 @@ OS_ISO     := $(BUILD)/asm-llm-os$(OS_SUFFIX).iso
 OS_DISK    := $(BUILD)/asm-llm-os$(OS_SUFFIX).img
 OVMF_CODE  ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 OVMF_VARS  ?= /usr/share/OVMF/OVMF_VARS_4M.fd
-OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DAMX=$(AMX) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -I$(SHARED_DIR)/ -I$(P2_DIR)/
+OS_AFLAGS  := -f elf64 -DBARE_METAL -DFAST_Q8=$(FAST_Q8) -DAVX1=$(AVX1) -DAVX_VNNI=$(AVX_VNNI) -DAMX=$(AMX) -DSSE2=$(SSE2) -DMAX_CHAT_SESSIONS=$(CHAT_SESSIONS) -DTLOG=$(TLOG) -DNET=$(NET) -DNIC_ENA -I$(SHARED_DIR)/ -I$(P2_DIR)/
 ifeq ($(UEFI_TP_SELFTEST),1)
 OS_AFLAGS += -DTP_RUN_SELFTEST=1
 endif
@@ -245,7 +245,6 @@ OS_OBJS := \
 	$(OS_BUILD)/smp.o \
 	$(OS_BUILD)/cpupm.o \
 	$(OS_BUILD)/ec2pci.o \
-	$(OS_BUILD)/ec2vnet.o \
 	$(OS_BUILD)/ena.o \
 	$(OS_BUILD)/net.o \
 	$(OS_BUILD)/http.o \
@@ -277,11 +276,9 @@ endif
 # driver table then also lists the USB Ethernet driver; without it the table is keyboard / mouse only.
 NET_CORE    := nic nicutil netstack dhcp
 NET_DRIVERS := e1000 r8169 rtl8139 virtio_net i219 usb_ecm
-ifeq ($(NET),1)
-OS_OBJS += $(OS_BUILD)/netcmd.o $(foreach m,$(NET_CORE) $(NET_DRIVERS),$(OS_BUILD)/$(m).o) $(OS_BUILD)/xhci_drivers_net.o
-else
-OS_OBJS += $(OS_BUILD)/xhci_drivers_hid.o
-endif
+# EC2 fork: the drivers and nic.asm are always linked (with ENA in the table, -DNIC_ENA);
+# 02-baremetal-os/net.asm (TCP / HTTP) runs on them instead of netstack / dhcp / netcmd.
+OS_OBJS += $(foreach m,nic nicutil $(NET_DRIVERS),$(OS_BUILD)/$(m).o) $(OS_BUILD)/xhci_drivers_net.o
 
 # --- Phase 3: Pure x86-64 Mini-GPT Training & Inference Engine (32 KB ELF) ---
 P3_DIR       := 03-minigpt-train

@@ -1,7 +1,8 @@
 ; ============================================================================
 ; os/net.asm — Minimal polled network stack: Ethernet / ARP / IPv4 / ICMP / TCP
 ;
-; Single NIC (virtio-net in QEMU, ENA on EC2 Nitro) behind function pointers,
+; Single NIC through shared/net/nic.asm (ENA on EC2 Nitro, virtio-net in QEMU,
+; any other card nic.asm has a driver for),
 ; IPv4 address from the cmdline (ip=) or, without it, from DHCP; one TCP
 ; server port (port=, default 7777) and ONE connection at a time, which can
 ; also be an outgoing one (tcp_connect: imds.asm reads EC2 user-data). Everything is polled: net_poll() is
@@ -45,22 +46,16 @@ default rel
 %define SBUF_SIZE       65536
 %define RBUF_SIZE       16384
 %define TCP_MSS_MAX     1460
+%define RX_FRAME_MAX    2048
+%define NIC_ID_ENA      7               ; shared/net/nic.asm: NIC ena, 1, 7
 %define RTO_INIT_NS     300000000
 %define RTO_MAX_NS      4000000000
 %define TCP_MAX_RETRIES 10
 %define WRITE_STALL_NS  5000000000
 
-extern virtio_net_init
-extern vnet_tx
-extern vnet_rx_poll
-extern vnet_rx_release
-extern vnet_mac
-extern ena_init
-extern ena_tx
-extern ena_rx_poll
-extern ena_rx_release
-extern ena_mac
+extern nic_init, nic_send, nic_recv, nic_mac, nic_type
 extern ena_irq_arm
+extern g_tsc_mhz
 extern pci_dump
 extern timer_ns
 extern console_write_cstr
@@ -96,32 +91,17 @@ net_init:
     push    rbx
     lea     rsi, [rel msg_probe]
     call    log_str
-    call    virtio_net_init
+    mov     edi, [rel g_tsc_mhz]
+    call    nic_init                    ; eax = nic_type, -1 none
     test    eax, eax
-    jnz     .try_ena
-    lea     rax, [rel vnet_tx]
-    mov     [rel nic_tx], rax
-    lea     rax, [rel vnet_rx_poll]
-    mov     [rel nic_rx], rax
-    lea     rax, [rel vnet_rx_release]
-    mov     [rel nic_rel], rax
-    lea     rsi, [rel vnet_mac]
-    lea     rbx, [rel str_virtio]
-    jmp     .have_nic
-.try_ena:
-    call    ena_init
-    test    eax, eax
-    jnz     .fail
-    lea     rax, [rel ena_tx]
-    mov     [rel nic_tx], rax
-    lea     rax, [rel ena_rx_poll]
-    mov     [rel nic_rx], rax
-    lea     rax, [rel ena_rx_release]
-    mov     [rel nic_rel], rax
-    lea     rax, [rel ena_irq_arm]
-    mov     [rel nic_arm], rax
-    lea     rsi, [rel ena_mac]
-    lea     rbx, [rel str_ena]
+    js      .fail
+    cmp     eax, NIC_NAMES
+    jb      .named
+    xor     eax, eax
+.named:
+    lea     rcx, [rel nic_names]
+    mov     rbx, [rcx + rax*8]
+    lea     rsi, [rel nic_mac]
 .have_nic:
     lea     rdi, [rel net_mac]
     mov     eax, [rsi]
@@ -226,16 +206,22 @@ net_poll:
     push    rbx
     mov     ebx, 64
 .lp:
-    call    [rel nic_rx]
-    test    rax, rax
+    lea     rdi, [rel rx_frame]
+    mov     esi, RX_FRAME_MAX
+    call    nic_recv
+    test    eax, eax
     jz      .timers
-    mov     rdi, rax
-    mov     esi, edx
+    lea     rdi, [rel rx_frame]
+    mov     esi, eax
     call    net_input
-    call    [rel nic_rel]
     dec     ebx
     jnz     .lp
 .timers:
+    cmp     byte [rel tx_blocked], 0
+    je      .no_retry
+    mov     byte [rel tx_blocked], 0
+    call    tcp_output
+.no_retry:
     call    tcp_timer
     pop     rbx
     mov     dword [rel in_poll], 0
@@ -244,15 +230,13 @@ net_poll:
 
 ; int net_irq_arm(void) - before the BSP halts (cpu_idle): -1 = frames are
 ; waiting, 1 = the NIC will interrupt on the next frame, 0 = no NIC interrupt
-; (virtio-net, or no network): wake up on the timer and poll.
+; (any card but ENA, or no network): wake up on the timer and poll.
 net_irq_arm:
     xor     eax, eax
     cmp     dword [rel g_net_up], 0
     je      .ret
-    mov     rcx, [rel nic_arm]
-    test    rcx, rcx
-    jz      .ret
-    jmp     rcx
+    cmp     dword [rel nic_type], NIC_ID_ENA ; the one driver with an RX interrupt
+    je      ena_irq_arm
 .ret:
     ret
 
@@ -744,6 +728,11 @@ tcp_output:
     call    send_segment
     add     rsp, 8
     pop     rcx
+    test    eax, eax
+    jz      .sent
+    mov     byte [rel tx_blocked], 1    ; NIC ring full: net_poll sends the rest
+    jmp     .done
+.sent:
     add     [rel snd_nxt], ecx
     mov     r12d, 1
     cmp     qword [rel rto_deadline], 0
@@ -1518,7 +1507,7 @@ tx_frame:
 .send:
     mov     rdi, r8
     mov     esi, ecx
-    jmp     [rel nic_tx]
+    jmp     nic_send
 
 ; Logging straight to COM1/VGA (never mirrored to TCP)
 log_str:
@@ -1556,7 +1545,7 @@ log_dec:
 
 section .rodata
 hexd:       db "0123456789abcdef"
-msg_probe:  db "[net] probing PCI for virtio-net / ENA ...", 10, 0
+msg_probe:  db "[net] probing for a NIC ...", 10, 0
 msg_nic:    db "[net] nic=", 0
 msg_mac:    db " mac=", 0
 msg_ip:     db " ip=", 0
@@ -1564,8 +1553,18 @@ msg_tcp:    db " tcp=", 0
 msg_nonic:  db "[net] no usable NIC found", 10, 0
 msg_nodhcp: db "[net] no DHCP reply (and no ip= on the cmdline)", 10, 0
 msg_dhcp:   db "[net] address from DHCP", 10, 0
+; nic_type -> name (shared/net/nic.asm table ids)
+str_nic:    db "nic", 0
+str_r8169:  db "r8169", 0
+str_e1000:  db "e1000", 0
+str_rtl:    db "rtl8139", 0
 str_virtio: db "virtio", 0
+str_usb:    db "usb-ecm", 0
+str_i219:   db "i219", 0
 str_ena:    db "ena", 0
+align 8
+nic_names:  dq str_nic, str_r8169, str_e1000, str_rtl, str_virtio, str_usb, str_i219, str_ena
+NIC_NAMES   equ ($ - nic_names) / 8
 str_colon:  db ":", 0
 str_dot:    db ".", 0
 str_nl:     db 10, 0
@@ -1580,10 +1579,7 @@ txbuf:          resb 2048
 sbuf:           resb SBUF_SIZE
 rbuf:           resb RBUF_SIZE
 alignb 8
-nic_tx:         resq 1
-nic_rx:         resq 1
-nic_rel:        resq 1
-nic_arm:        resq 1                  ; int (*)(void), 0 = no NIC interrupt
+rx_frame:       resb RX_FRAME_MAX       ; nic_recv copies each frame here
 rto_deadline:   resq 1
 rto_ns:         resq 1
 g_net_mode:     resd 1                  ; 0 off, 1 echo, 2 chat, 3 http
@@ -1592,6 +1588,7 @@ g_net_port:     resd 1
 g_net_up:       resd 1
 g_tcp_new_conn: resd 1
 in_poll:        resd 1
+tx_blocked:     resb 1                  ; tcp_output stopped on a full NIC TX ring
 tcb_state:      resd 1
 tcb_rip:        resd 1
 tcb_mss:        resd 1
