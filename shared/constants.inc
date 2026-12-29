@@ -348,13 +348,20 @@
 %define CTX_KV_HEAD_BYTES   472         ; uint64: stride between kv heads (Linux: a whole context of positions)
 %define CTX_KV_V_OFF        480         ; uint64: offset of the V half from a block's K
 %define CTX_KV_BLOCK_BYTES  488         ; uint64: total bytes per block (K half + V half)
-%define CTX_SIZE            496
+%define CTX_BB_SCR          496         ; [MAX_THREADS][2][max_seq] attention scores per thread
+%define CTX_BB_SCRQ         504         ; [n_threads][ATT_Q][2][max_seq] blocked attention (lazy)
+%define CTX_BB_X_SIZE       512         ; uint64: bytes of the CTX_BB_X block (for model_free)
+%define CTX_BB_SCR_SIZE     520         ; uint64: bytes of the CTX_BB_SCR mapping (for model_free)
+%define CTX_BB_SCRQ_SIZE    528         ; uint64: bytes of the CTX_BB_SCRQ mapping (for model_free)
+%define CTX_SIZE            536
 %endif
 
 ; --- Batched prefill ---
 %define TP_JOB_FN           -2          ; callback job fn(i0, i1, tid)
 %define TP_CHUNK_BYTES      262144      ; max weight bytes of one pool chunk (L2-resident)
-%define PREFILL_BATCH_MAX   32          ; max tokens per transformer_forward_batch
+%define ATT_Q               8           ; batched attention: tokens per K / V pass (shifts by 3 in transformer.asm)
+%define ATT_TB              KV_BLOCK_TOKENS ; batched attention: keys per block = one paged KV block
+%define PREFILL_BATCH_MAX   128         ; max tokens per transformer_forward_batch
 %define PREFILL_MAX_K       MODEL_MAX_K ; max matmul K of the batched path: any model that loads
 ; Quantized activation slots; strides padded off 4 KiB multiples (L1D sets)
 %define Q8B_XQ_STRIDE       (PREFILL_MAX_K + 64)
