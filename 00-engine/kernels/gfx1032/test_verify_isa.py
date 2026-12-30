@@ -45,6 +45,8 @@ class VerifyIsaUnitTests(unittest.TestCase):
             "v_cmp_lt_u32_e64",
             "v_cmpx_eq_f32_e64",
             "v_mul_f32_e64",
+            "v_max_f32_e64",
+            "v_min_f32_e64",
             "v_readlane_b32",
         ):
             with self.subTest(mnemonic=mnemonic):

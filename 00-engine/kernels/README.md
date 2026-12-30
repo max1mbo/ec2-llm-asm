@@ -6,6 +6,7 @@ All hand-assembled GPU machine-code backends live here, organized by target GPU 
 |---|---|---|---|
 | `sm86/` | NVIDIA Ampere (`RTX 3060`–`3090 Ti`, `A40`, `A4000`–`A6000`) | `dense/` (Qwen3), `qwen35-moe/` (Qwen3.5 MoE + DeltaNet), `multi-arch/` (Llama 3 / Qwen2.5 / Qwen3), `quant-lab/` | **Production** (beats `llama.cpp` CUDA 28/28 tests) |
 | `sm70/` | NVIDIA Volta GV100 (`Tesla V100` SXM2/PCIe, `Titan V`) | `dense/` (Qwen3 single-GPU Linux-static, [`sm70/dense/README.md`](sm70/dense/README.md)) | **Linux-static verified** (Tesla V100-SXM2, stock clocks, ECC-on) |
+| [`sm50/`](sm50/dense/README.md) | NVIDIA Maxwell GM107 (`Quadro K2200`, `GTX 750 Ti / 750`) | `dense/` (Qwen3 Q8_0 single-GPU Linux-static, [`sm50/dense/README.md`](sm50/dense/README.md)) | **Linux-static verified** (Quadro K2200, 47.19 tok/s on Qwen3-0.6B Q8_0) |
 | `sm37/` | NVIDIA Kepler GK210 (Tesla K80) | `k_smoke` only, for now ([`sm37/README.md`](sm37/README.md)) | **In progress** (no driver path yet; nothing has run on a K80) |
 | `sm89/` | NVIDIA Ada Lovelace (`RTX 4070`–`4090`, `L40S`) | — | **Help Wanted** (encoding base already in `tools/sass-toolchain/`) |
 | `sm120/` | NVIDIA Blackwell (`RTX 5080`–`5090`) | — | **Help Wanted** |

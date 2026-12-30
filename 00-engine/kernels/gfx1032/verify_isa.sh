@@ -5,7 +5,8 @@
 # One field is exempt: unused VOP3 source operands that hardware ignores, where
 # llvm-mc has changed what it writes across versions (LLVM 23 writes 0x80 inline
 # 0; LLVM 18/21 write 0): src2 (bits 18-26) of two-source VOP3 opcodes
-# (v_cmp*_e64 / v_cmpx*_e64, v_mul_f32_e64, v_readlane_b32), and src1+src2
+# (v_cmp*_e64 / v_cmpx*_e64, v_mul_f32_e64, v_max_f32_e64, v_min_f32_e64,
+# v_readlane_b32), and src1+src2
 # (bits 9-26) of one-source v_cvt_f32_f16_e64. Every other bit must match
 # exactly, whatever the llvm-mc version.
 set -euo pipefail
@@ -33,7 +34,7 @@ got, ref = bytearray.fromhex(sys.argv[1]), bytearray.fromhex(sys.argv[2])
 if len(got) != len(ref):
     sys.exit(1)
 for line in sys.stdin:
-    m = re.match(r"\s*(v_cmpx?_\w+_e64|v_mul_f32_e64|v_readlane_b32|v_cvt_f32_f16_e64)\b.*//\s*([0-9A-Fa-f]+):", line)
+    m = re.match(r"\s*(v_cmpx?_\w+_e64|v_mul_f32_e64|v_max_f32_e64|v_min_f32_e64|v_readlane_b32|v_cvt_f32_f16_e64)\b.*//\s*([0-9A-Fa-f]+):", line)
     if m:
         o = int(m.group(2), 16) + 4
         mask = (0x3FFFF << 9) if m.group(1) == "v_cvt_f32_f16_e64" else (0x1FF << 18)

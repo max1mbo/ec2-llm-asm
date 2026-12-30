@@ -739,14 +739,29 @@ class MaxwellTests(unittest.TestCase):
         # NVDISASM_SM50 set, NVIDIA must agree on each instruction.
         here = Path(__file__).resolve().parent
         nv = os.environ.get("NVDISASM_SM50")
+        pack_ptx = here.parents[1] / "kernels/sm37/kernels_sm37.ptx"
+        pack_obj = here.parents[1] / "kernels/sm50/dense/build/kernels_sm50.o"
+        pack = {}
+        nop_bundle = maxwell.assemble("\n".join(["NOP | sched=0x007e0"] * 3))
+        def strip_nop_bundles(code):
+            while code.endswith(nop_bundle) and len(code) > 32:
+                code = code[:-32]
+            return code
+        self.assertTrue(pack_obj.exists(), f"missing {pack_obj}; build TARGET=nvidia-gm107 first")
+        image = read_image(pack_obj)
+        bounds = [start for start, _ in image.entries] + [len(image.data)]
+        for i, (_, name) in enumerate(image.entries):
+            pack[name] = strip_nop_bundles(image.data[bounds[i]:bounds[i + 1]])
         seen = set()
-        for ptx in (here.parents[1] / "kernels/sm37/kernels_sm37.ptx", here / "sm50_reference.ptx"):
+        for ptx in (pack_ptx, here / "sm50_reference.ptx"):
             with tempfile.TemporaryDirectory() as tmp:
                 cubin = Path(tmp) / "reference.cubin"
                 subprocess.run([os.environ["PTXAS_SM50"], "-arch=sm_50", ptx, "-o", cubin],
                                check=True, capture_output=True)
                 kernels = cubin_text_sections(cubin.read_bytes())
             self.assertTrue(kernels)
+            if ptx == pack_ptx:
+                self.assertEqual(sorted(kernels), sorted(pack))
             for name, code in sorted(kernels.items()):
                 with self.subTest(kernel=name):
                     ops = list(maxwell.instructions(code))
@@ -755,6 +770,8 @@ class MaxwellTests(unittest.TestCase):
                     self.assertEqual(maxwell_hazards.audit(ops), [])
                     if nv:
                         maxwell.differential(code, f"{name}.bin", nv)
+                    if ptx == pack_ptx:
+                        self.assertEqual(pack[name], strip_nop_bundles(code))
         self.assertEqual({f"{f.name} {f.template}" for f in maxwell.FORMS} - seen, NOT_FROM_PTXAS)
 
     def test_hazard_audit(self):

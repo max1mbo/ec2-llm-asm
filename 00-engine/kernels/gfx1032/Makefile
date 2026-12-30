@@ -7,7 +7,7 @@ BUILD     := build
 NASMFLAGS := -Werror -f elf64 -I.
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
-.PHONY: all clean test-hello test-gemv test-gemv-k test-cpu bench-bw verify-isa
+.PHONY: all clean test-hello test-gemv test-gemv-k test-gemv-moe-dp4a test-cpu bench-bw verify-isa
 
 # Full engine: the sm86/dense host (CLI, GGUF loader, tokenizer, sampler) with
 # this directory's gpu_model.asm in place of the NVIDIA backend.
@@ -21,7 +21,7 @@ ENG_OBJS  := $(BUILD)/kfd.o $(BUILD)/gpu_model.o $(BUILD)/kquant_host.o $(BUILD)
              $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o
 
 # Qwen4-35B-A3B (qwen4exp): same host, qwen4_model.asm backend + CPU MoE
-Q4_KERNELS := gemv_f32_kernel.inc gemv_f16_kernel.inc gemv_bf16_kernel.inc gemv_iq4xs_moe_kernel.inc gemv_q4k_moe512_kernel.inc gemv_q5k_gdn_kernel.inc \
+Q4_KERNELS := gemv_f32_kernel.inc gemv_f16_kernel.inc gemv_bf16_kernel.inc gemv_iq4xs_moe_kernel.inc gemv_q4k_moe512_kernel.inc gemv_iq4xs_q8_mt_kernel.inc gemv_q4k_512_q8_mt_kernel.inc q8k_512_quant_kernel.inc gemv_q5k_gdn_kernel.inc \
              copy_mt_kernel.inc swiglu_mt_kernel.inc q4ew_mt_kernel.inc rmsrows_mt_kernel.inc moe_topk_mt_kernel.inc \
              q4ew_kernel.inc hcup_kernel.inc gemv_q8_mt_kernel.inc gemv_q5k_mt_kernel.inc gemv_f32_mt_kernel.inc gemv_f16_mt_kernel.inc gemv_bf16_mt_kernel.inc hcup_mt_kernel.inc tstamp_kernel.inc rmsrows_kernel.inc gdn_rec_kernel.inc qsaprep_kernel.inc qsaidx_kernel.inc qsascore_kernel.inc qsasel_kernel.inc attn256_kernel.inc attn256s_kernel.inc attncomb_kernel.inc prefetch_kernel.inc \
              moe_topk_kernel.inc moe_router_topk_kernel.inc plegate_kernel.inc
@@ -62,6 +62,15 @@ $(BUILD)/test_gemv_k.o: test_gemv_k.asm kfd_consts.inc rdna_target.inc rdna2.inc
 
 $(BUILD)/test_gemv_k: $(BUILD)/kfd.o $(BUILD)/test_gemv_k.o
 	$(LD) $(LDFLAGS) -o $@ $^
+
+$(BUILD)/test_gemv_moe_dp4a.o: test_gemv_moe_dp4a.asm kfd_consts.inc rdna_target.inc rdna2.inc gemv_iq4xs_q8_mt_kernel.inc q8k_512_quant_kernel.inc gemv_q4k_512_q8_mt_kernel.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -o $@ $<
+
+$(BUILD)/test_gemv_moe_dp4a: $(BUILD)/kfd.o $(BUILD)/test_gemv_moe_dp4a.o $(BUILD)/math.o
+	$(LD) $(LDFLAGS) -o $@ $^
+
+test-gemv-moe-dp4a: $(BUILD)/test_gemv_moe_dp4a
+	$(BUILD)/test_gemv_moe_dp4a
 
 test-gemv-k: $(BUILD)/test_gemv_k
 	$(BUILD)/test_gemv_k

@@ -23,7 +23,9 @@ default rel
 %include "constants.inc"
 
 extern q4_index, cm_init, cm_layer, cm_batch
-extern hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_Ntot, hc_qn, m_expv, m_hx, m_lw
+extern cb_gp_tab, cb_gp_xq, cb_gp_xd, cb_gp_y, cb_gp_launch_fn, cb_gp_join_fn
+extern cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng
+extern hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_va, hc_score, hc_Cl, hc_Ntot, hc_qn, m_expv, m_hx, m_lw
 extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_mmap_anon, sys_close, sys_exit_group
 
 %define TE_SIZE     72
@@ -39,8 +41,59 @@ alignb 64
 t_desc:     resq 3
 t_hdr:      resq 1
 t_stat:     resb 160
+t_gp_tab:   resq 256
+t_gp_lcnt:  resd 1
+t_gp_jcnt:  resd 1
+t_gp_xdok:  resd 1
 
 section .text
+
+; Mock GPU MoE launch/join for moe-gp: checks Phase 0.5 gathered non-zero xd
+; and fills each GPU pair g's cb_gp_y[g][0..2047] with f32(expert_id + 1).
+mock_gp_launch:
+    inc     dword [t_gp_lcnt]
+    mov     dword [t_gp_xdok], 1
+    xor     r8d, r8d                        ; expert index i = 0..cb_gp_nue-1
+.el:
+    cmp     r8d, [cb_gp_nue]
+    jae     .done
+    lea     rax, [cb_gp_ue]
+    mov     r9d, [rax + r8 * 4]             ; expert id e
+    lea     eax, [r9d + 1]
+    cvtsi2ss xmm0, eax                      ; f32(e + 1)
+    lea     rax, [cb_gp_uoff]
+    mov     r10d, [rax + r8 * 4]            ; first pair g
+    lea     rax, [cb_gp_ucnt]
+    mov     r11d, [rax + r8 * 4]            ; count
+.pl:
+    test    r11d, r11d
+    jz      .enxt
+    ; check cb_gp_xd[g][0] != 0.0 (proves Phase 0.5 gathered xd)
+    mov     rax, r10
+    shl     rax, 5
+    add     rax, [cb_gp_xd]
+    cmp     dword [rax], 0
+    jne     .xd_ok
+    mov     dword [t_gp_xdok], 0
+.xd_ok:
+    mov     rdi, r10
+    shl     rdi, 13
+    add     rdi, [cb_gp_y]
+    movd    eax, xmm0
+    mov     ecx, 2048
+    rep     stosd
+    inc     r10d
+    dec     r11d
+    jmp     .pl
+.enxt:
+    inc     r8d
+    jmp     .el
+.done:
+    ret
+
+mock_gp_join:
+    inc     dword [t_gp_jcnt]
+    ret
 
 ; parse_u(rdi = cstr) -> rax
 parse_u:
@@ -163,11 +216,13 @@ _start:
     je      .do_hcache
     cmp     cl, 'm'
     jne     .usage
-    movzx   ecx, byte [rax + 4]             ; 'l' in moe-layer, 'b' in moe-batch
+    movzx   ecx, byte [rax + 4]             ; 'l' in moe-layer, 'b' in moe-batch, 'g' in moe-gp
     cmp     cl, 'l'
     je      .do_moe_layer
     cmp     cl, 'b'
     je      .do_moe_batch
+    cmp     cl, 'g'
+    je      .do_moe_gp
 .usage:
     mov     edi, 1
     call    sys_exit_group
@@ -305,6 +360,87 @@ _start:
     xor     edi, edi
     call    sys_exit_group
 
+.do_moe_gp:
+    mov     rdi, [r13 + 16]                 ; in_bin
+    call    map_ro
+    test    rax, rax
+    js      .fail3
+    mov     r14, rax
+    mov     [t_desc], r14
+    lea     rax, [r14 + GATE_BYTES]
+    mov     [t_desc + 8], rax
+    lea     rax, [r14 + GATE_BYTES + UP_BYTES]
+    mov     [t_desc + 16], rax
+    mov     rdi, [r13 + 24]                 ; n_tokens
+    call    parse_u
+    mov     rbx, rax
+    call    cm_init
+    test    rax, rax
+    js      .fail3
+    ; Mark even experts (0, 2, 4, 6) as VRAM-cached in t_gp_tab
+    lea     rdi, [t_gp_tab]
+    mov     qword [rdi + 0 * 8], 1
+    mov     qword [rdi + 2 * 8], 1
+    mov     qword [rdi + 4 * 8], 1
+    mov     qword [rdi + 6 * 8], 1
+    mov     [cb_gp_tab], rdi
+    ; Allocate mock GPU offload buffers (xq, xd, y)
+    mov     rdi, rbx
+    shl     rdi, 14                         ; n * 8 * 2048
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     [cb_gp_xq], rax
+    mov     rdi, rbx
+    shl     rdi, 8                          ; n * 8 * 32
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     [cb_gp_xd], rax
+    mov     rdi, rbx
+    shl     rdi, 16                         ; n * 8 * 8192
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     [cb_gp_y], rax
+    lea     rax, [mock_gp_launch]
+    mov     [cb_gp_launch_fn], rax
+    lea     rax, [mock_gp_join]
+    mov     [cb_gp_join_fn], rax
+    mov     dword [t_gp_lcnt], 0
+    mov     dword [t_gp_jcnt], 0
+    mov     rdi, rbx
+    shl     rdi, 13
+    add     rdi, 4096
+    call    sys_mmap_anon
+    test    rax, rax
+    js      .fail3
+    mov     r15, rax
+    lea     rdi, [r14 + IN_OFF]
+    mov     rsi, r15
+    lea     rdx, [t_desc]
+    mov     ecx, ebx
+    call    cm_batch
+    mov     qword [cb_gp_tab], 0
+    cmp     dword [t_gp_lcnt], 1
+    jne     .fail3
+    cmp     dword [t_gp_jcnt], 1
+    jne     .fail3
+    cmp     dword [t_gp_xdok], 1
+    jne     .fail3
+    mov     rdi, [r13 + 32]                 ; out_bin
+    mov     rsi, r15
+    mov     rdx, rbx
+    shl     rdx, 13
+    call    write_file
+    test    rax, rax
+    js      .fail3
+    xor     edi, edi
+    call    sys_exit_group
+
 .do_hcache:
     cmp     r12, 3
     jb      .usage
@@ -313,14 +449,19 @@ _start:
     test    rax, rax
     js      .fail3
     mov     [m_hx], rax
-    mov     edi, 4096
+    ; Allocate 40 distinct 4096-byte L_TAB pages (one per layer)
+    mov     edi, 40 * 4096
     call    sys_mmap_anon
     test    rax, rax
     js      .fail3
+    mov     rbp, rax                        ; rbp = ltab_base (40 * 4096 B)
     lea     rdi, [m_lw]
     xor     ecx, ecx
 .ltab:
-    mov     [rdi + 144], rax
+    mov     rdx, rcx
+    shl     rdx, 12
+    lea     rsi, [rbp + rdx]
+    mov     [rdi + 144], rsi
     add     rdi, 248
     inc     ecx
     cmp     ecx, 40
@@ -369,57 +510,147 @@ _start:
     mov     r14d, [hc_qn]
     lea     rdi, [hc_slot]
     movzx   r15d, byte [rdi + 0]            ; expect HC_PEND (254)
-    ; set skewed scores on layers 0..19 (experts 0..7 only) vs flat on layers 20..39 (all 256)
+
+    ; --- Populate all 40 layers (10 slots each = 400 VAs) for hc_repart ---
+    ; Reset hc_slot (HC_NONE=0xff), hc_exp (0x7fff), hc_va (0), hc_score (0), and all 40 L_TAB pages
+    lea     rdi, [hc_slot]
+    mov     eax, 0xffffffff
+    mov     ecx, (40 * 256) / 4
+    rep stosd
+    lea     rdi, [hc_exp]
+    mov     eax, 0x7fff7fff
+    mov     ecx, (40 * 256) / 2
+    rep stosd
+    lea     rdi, [hc_va]
+    xor     eax, eax
+    mov     ecx, 40 * 256
+    rep stosq
     lea     rdi, [hc_score]
     xor     eax, eax
     mov     ecx, 40 * 256
     rep stosd
+    mov     rdi, rbp
+    xor     eax, eax
+    mov     ecx, (40 * 4096) / 8
+    rep stosq
+
+    xor     ecx, ecx                        ; l = 0..39
+.pop_l:
+    lea     rdi, [hc_Cl]
+    mov     qword [rdi + rcx * 8], 10
+    mov     r8, rcx
+    shl     r8, 8                           ; l * 256
+    mov     r9, rcx
+    shl     r9, 12
+    add     r9, rbp                         ; L_TAB[l]
+    xor     edx, edx                        ; s = 0..9
+.pop_s:
+    ; Distinct fake VA: 0x10000000 + (l * 10 + s) * 0x10000
+    imul    rax, rcx, 10
+    add     rax, rdx
+    shl     rax, 16
+    add     rax, 0x10000000
+    lea     rsi, [r8 + rdx]
+    lea     rdi, [hc_va]
+    mov     [rdi + rsi * 8], rax
+    ; Leave slot 3 empty on every 4th layer (l % 4 == 0)
+    test    ecx, 3
+    jnz     .pop_fill
+    cmp     edx, 3
+    je      .pop_sn
+.pop_fill:
+    ; Map expert e = s into slot s, populate hc_exp, hc_slot, and both halves of L_TAB[l]
+    lea     rdi, [hc_exp]
+    mov     [rdi + rsi * 2], dx
+    lea     rdi, [hc_slot]
+    mov     [rdi + rsi], dl
+    mov     [r9 + rdx * 8], rax             ; gate|up VA
+    lea     r10, [rax + 0x1000]
+    mov     [r9 + 2048 + rdx * 8], r10      ; down VA
+.pop_sn:
+    inc     edx
+    cmp     edx, 10
+    jb      .pop_s
+
+    ; Scores: layers 0..19 peaked on experts 0..15 (grow > 10);
+    ;         layers 20..39 flat on all 256 (shrink < 10) with strictly increasing
+    ;         scores 1.0 + e/128 on experts 0..9 so coldest-first order is deterministic.
     lea     rdi, [hc_score]
-    xor     ecx, ecx
-.hs_l:
     cmp     ecx, 20
     jae     .hs_flat
-    mov     eax, 0x41200000                 ; 10.0f on 0..7 (peaked)
-    mov     r9d, 8
-    jmp     .hs_e0
-.hs_flat:
-    mov     eax, 0x3f800000                 ; 1.0f on 0..255 (flat)
-    mov     r9d, 256
-.hs_e0:
     xor     edx, edx
-.hs_e:
-    mov     r8, rcx
-    shl     r8, 8
-    add     r8, rdx
-    mov     [rdi + r8 * 4], eax
+.hs_pk:
+    lea     rsi, [r8 + rdx]
+    mov     dword [rdi + rsi * 4], 0x42c80000 ; 100.0f on experts 0..15
     inc     edx
-    cmp     edx, r9d
-    jb      .hs_e
+    cmp     edx, 16
+    jb      .hs_pk
+    jmp     .pop_ln
+.hs_flat:
+    xor     edx, edx
+.hs_fl:
+    lea     rsi, [r8 + rdx]
+    mov     eax, 0x3f800000                 ; 1.0f
+    cmp     edx, 10
+    jae     .hs_fl_st
+    mov     r10d, edx
+    shl     r10d, 16
+    add     eax, r10d                       ; 1.0f + e * (1/128) for e = 0..9
+.hs_fl_st:
+    mov     [rdi + rsi * 4], eax
+    inc     edx
+    cmp     edx, 256
+    jb      .hs_fl
+.pop_ln:
     inc     ecx
     cmp     ecx, 40
-    jb      .hs_l
+    jb      .pop_l
+
     call    hc_repart
-    ; write [mask(u32), hc_qn(u32), slot0(u32), hc_Cl[0..39](40*u64)] = 332 bytes
-    mov     edi, 4096
+
+    ; Write dump (276812 bytes):
+    ;   +0:      mask(u32), hc_qn(u32), slot0(u32)  [12 B]
+    ;   +12:     hc_Cl[40]                          [320 B]
+    ;   +332:    hc_va[40*256]                      [81920 B]
+    ;   +82252:  hc_exp[40*256]                     [20480 B]
+    ;   +102732: hc_slot[40*256]                    [10240 B]
+    ;   +112972: ltab[40*4096]                      [163840 B]
+    mov     edi, 282624                     ; 276812 rounded up to page multiple
     call    sys_mmap_anon
     test    rax, rax
     js      .fail3
-    mov     [rax + 0], ebx
-    mov     [rax + 4], r14d
-    mov     [rax + 8], r15d
+    mov     r12, rax                        ; out buffer base
+    mov     [r12 + 0], ebx
+    mov     [r12 + 4], r14d
+    mov     [r12 + 8], r15d
     lea     rsi, [hc_Cl]
-    lea     rdi, [rax + 12]
-    mov     ecx, 40 * 2
-    rep movsd
+    lea     rdi, [r12 + 12]
+    mov     ecx, 40
+    rep movsq
+    lea     rsi, [hc_va]
+    lea     rdi, [r12 + 332]
+    mov     ecx, 40 * 256
+    rep movsq
+    lea     rsi, [hc_exp]
+    lea     rdi, [r12 + 82252]
+    mov     ecx, (40 * 256) / 4
+    rep movsq
+    lea     rsi, [hc_slot]
+    lea     rdi, [r12 + 102732]
+    mov     ecx, (40 * 256) / 8
+    rep movsq
+    mov     rsi, rbp
+    lea     rdi, [r12 + 112972]
+    mov     ecx, (40 * 4096) / 8
+    rep movsq
     mov     rdi, [r13 + 16]                 ; out_bin
-    mov     rsi, rax
-    mov     edx, 332
+    mov     rsi, r12
+    mov     edx, 276812
     call    write_file
     test    rax, rax
     js      .fail3
     xor     edi, edi
     call    sys_exit_group
-
 .reject:
     mov     edi, 2
     call    sys_exit_group

@@ -39,13 +39,14 @@ alignb 2
 hc_exp:     resw Q_NL * 256                 ; slot -> expert (0x7fff empty), bit 15: reserved
 alignb 8
 hc_Cl:      resq Q_NL                       ; slots owned by each layer
-hc_off:     resq Q_NL                       ; starting global slot index of each layer
 hc_newC:    resq Q_NL                       ; scratch for global partition
-hc_slot_va: resq Q_NL * 256                 ; global slot index -> VRAM VA
+hc_va:      resq Q_NL * 256                 ; (layer << 8 | slot) -> VRAM VA
+hc_free_va: resq Q_NL * 256                 ; scratch stack of pool VAs (init & hc_repart)
 alignb 32
 hc_prob:    resd Q_NL * 256                 ; normalized per-layer expert probabilities
 hc_Ntot:    resq 1                          ; total pooled VRAM slots
 hc_part_dn: resq 1                          ; 1 once global partition applied
+hc_warmed:  resq 1                          ; 1 once hc_pf_warm has populated VRAM slots
 hc_q:       resq HC_QMAX                    ; uploads: l | e << 8 | slot << 16 | chunk << 32
 hc_qn:      resd 1
 hc_budget:  resd 1                      ; uploads this layer may still start
@@ -102,10 +103,10 @@ hc_chunk_:
     mov     r13d, esi
     mov     r14d, edx
     mov     r15d, ecx
-    lea     rax, [hc_off]
-    mov     rax, [rax + r12 * 8]
-    add     rax, r14                        ; global slot index
-    lea     rcx, [hc_slot_va]
+    mov     rax, r12
+    shl     rax, 8
+    add     rax, r14                        ; (layer << 8) | slot
+    lea     rcx, [hc_va]
     mov     rbp, [rcx + rax * 8]            ; the slot VA
     imul    rbx, r12, L_SIZE
     lea     rax, [m_lw]
@@ -223,7 +224,7 @@ hc_chunk_:
     ret
 
 ; hc_pool_init() -> rax = 0 | negative: allocate hc_Ntot pooled VRAM slots in safe
-; 256-slot BO chunks, fill hc_slot_va[], and initialize uniform hc_Cl[] / hc_off[].
+; 256-slot BO chunks and distribute their VAs into per-layer hc_va[l][slot].
 hc_pool_init:
     push    rbx
     push    rbp
@@ -296,7 +297,7 @@ hc_pool_init:
     mov     [rcx + rdx * 8], rsi
     inc     qword [hc_bo_n]
 .norec:
-    lea     rcx, [hc_slot_va]
+    lea     rcx, [hc_free_va]
     xor     ebp, ebp
 .fill:
     cmp     rbp, rbx
@@ -307,7 +308,7 @@ hc_pool_init:
     inc     rbp
     jmp     .fill
 .dist:
-    ; distribute hc_Ntot evenly across layers [m_expv .. Q_NL - 1] (zero wasted remainder)
+    ; distribute hc_Ntot evenly across layers [m_expv .. Q_NL - 1] into per-layer hc_va[]
     mov     rcx, Q_NL
     sub     rcx, [m_expv]
     mov     rax, r13
@@ -315,9 +316,9 @@ hc_pool_init:
     div     rcx                             ; rax = base per layer, rdx = remainder
     mov     [hc_C], rax
     mov     r8, [m_expv]
-    xor     r9d, r9d                        ; running offset
+    xor     r9d, r9d                        ; running index in hc_free_va[]
     lea     r10, [hc_Cl]
-    lea     r11, [hc_off]
+    lea     r11, [hc_va]
 .dl:
     cmp     r8, Q_NL
     jae     .ok
@@ -328,12 +329,26 @@ hc_pool_init:
     dec     rdx
 .nrem:
     mov     [r10 + r8 * 8], rcx
-    mov     [r11 + r8 * 8], r9
+    mov     rbp, r8
+    shl     rbp, 8
+    lea     rdi, [r11 + rbp * 8]            ; &hc_va[l][0]
+    lea     rsi, [hc_free_va]
+    lea     rsi, [rsi + r9 * 8]
     add     r9, rcx
+    xor     ebx, ebx
+.cva:
+    cmp     rbx, rcx
+    jae     .dln
+    mov     rbp, [rsi + rbx * 8]
+    mov     [rdi + rbx * 8], rbp
+    inc     rbx
+    jmp     .cva
+.dln:
     inc     r8
     jmp     .dl
 .ok:
     mov     qword [hc_part_dn], 0
+    mov     qword [hc_warmed], 0
     xor     eax, eax
 .out:
     pop     r13
@@ -634,7 +649,7 @@ hc_pf_learn:
     xor     ecx, ecx
 .add:
     cmp     ecx, r8d
-    jae     .done
+    jae     .add_gp
     mov     eax, [r9 + rcx * 4]
     and     eax, 255
     vcvtsi2ss xmm0, xmm0, dword [r10 + rcx * 4]
@@ -642,6 +657,21 @@ hc_pf_learn:
     vmovss  [rdx + rax * 4], xmm0
     inc     ecx
     jmp     .add
+.add_gp:
+    mov     r8d, [cb_gp_nue]
+    lea     r9, [cb_gp_ue]
+    lea     r10, [cb_gp_ucnt]
+    xor     ecx, ecx
+.addg:
+    cmp     ecx, r8d
+    jae     .done
+    mov     eax, [r9 + rcx * 4]
+    and     eax, 255
+    vcvtsi2ss xmm0, xmm0, dword [r10 + rcx * 4]
+    vaddss  xmm0, xmm0, [rdx + rax * 4]
+    vmovss  [rdx + rax * 4], xmm0
+    inc     ecx
+    jmp     .addg
 .done:
     ret
 
@@ -677,6 +707,7 @@ hc_pf_warm:
 .warm_go:
     lea     rdi, [hc_warm_worker]
     call    cm_run_parallel
+    mov     qword [hc_warmed], 1
 .ret:
     ret
 
@@ -850,38 +881,143 @@ hc_repart:
     inc     r12
     jmp     .grl
 .apply:
-    ; 4. install hc_Cl[] / hc_off[] and clear L_TAB / hc_slot / hc_exp (slots moved)
-    xor     r9d, r9d                        ; running offset
+    ; 4. Resize per-layer slot counts in place, keeping already-resident hot experts in VRAM!
+    ;    Pass A (shrinking layers): evict only (oldC - newC) coldest slots, compacting
+    ;    kept slots down into [0..newC-1] and pushing freed VAs onto hc_free_va[].
+    xor     r9d, r9d                        ; free_n (count in hc_free_va[])
     mov     r12, [m_expv]
-.appl:
+.sh_l:
     cmp     r12, Q_NL
-    jae     .done
-    mov     rax, [r11 + r12 * 8]
-    lea     rcx, [hc_Cl]
-    mov     [rcx + r12 * 8], rax
-    lea     rcx, [hc_off]
-    mov     [rcx + r12 * 8], r9
-    add     r9, rax
-    imul    rbx, r12, L_SIZE
-    lea     rcx, [m_lw]
-    mov     rbx, [rcx + rbx + L_TAB]
+    jae     .gr_init
+    lea     rax, [hc_Cl]
+    mov     r13, [rax + r12 * 8]            ; oldC
+    mov     r14, [r11 + r12 * 8]            ; newC
+    cmp     r14, r13
+    jae     .sh_next
     mov     r15, r12
-    shl     r15, 8
+    shl     r15, 8                          ; l * 256
+    imul    rbx, r12, L_SIZE
+    lea     rax, [m_lw]
+    mov     rbx, [rax + rbx + L_TAB]        ; layer L_TAB (may be 0 in unit tests)
+.sh_ev:
+    cmp     r13, r14
+    jbe     .sh_done_l
+    ; Find coldest slot in [0 .. r13 - 1] (empty slots first, else min hc_score)
+    vmovss  xmm1, [hc_big]
+    xor     edx, edx                        ; best_s
     xor     ecx, ecx
-.clre:
+.sh_scan:
+    cmp     rcx, r13
+    jae     .sh_got
+    lea     rax, [hc_exp]
+    lea     rsi, [r15 + rcx]
+    movzx   eax, word [rax + rsi * 2]
+    and     eax, 0x7fff
+    cmp     eax, 256
+    jae     .sh_empty
+    lea     rsi, [hc_score]
+    add     rax, r15
+    vmovss  xmm0, [rsi + rax * 4]
+    vucomiss xmm0, xmm1
+    jae     .sh_sn
+    vmovss  xmm1, xmm0
+    mov     edx, ecx
+.sh_sn:
+    inc     ecx
+    jmp     .sh_scan
+.sh_empty:
+    mov     edx, ecx
+.sh_got:
+    ; Evict slot rdx
+    lea     rax, [hc_exp]
+    lea     rsi, [r15 + rdx]
+    movzx   ecx, word [rax + rsi * 2]
+    and     ecx, 0x7fff
+    cmp     ecx, 256
+    jae     .sh_push
+    test    rbx, rbx
+    jz      .sh_notab
     mov     qword [rbx + rcx * 8], 0
     mov     qword [rbx + 2048 + rcx * 8], 0
+.sh_notab:
     lea     rax, [hc_slot]
     add     rax, r15
     mov     byte [rax + rcx], HC_NONE
+.sh_push:
+    lea     rax, [hc_va]
+    lea     rsi, [r15 + rdx]
+    mov     rcx, [rax + rsi * 8]
+    lea     rdi, [hc_free_va]
+    mov     [rdi + r9 * 8], rcx
+    inc     r9
+    ; Swap last slot (r13 - 1) into rdx if rdx != r13 - 1
+    dec     r13
+    cmp     rdx, r13
+    je      .sh_clr_last
+    lea     rdi, [r15 + r13]
+    mov     rcx, [rax + rdi * 8]
+    mov     [rax + rsi * 8], rcx
     lea     rax, [hc_exp]
-    lea     rdx, [r15 + rcx]
-    mov     word [rax + rdx * 2], 0x7fff
-    inc     ecx
+    movzx   ecx, word [rax + rdi * 2]
+    and     ecx, 0x7fff
+    mov     [rax + rsi * 2], cx
     cmp     ecx, 256
-    jb      .clre
+    jae     .sh_clr_last
+    lea     rax, [hc_slot]
+    add     rax, r15
+    mov     [rax + rcx], dl
+.sh_clr_last:
+    lea     rdi, [r15 + r13]
+    lea     rax, [hc_exp]
+    mov     word [rax + rdi * 2], 0x7fff
+    lea     rax, [hc_va]
+    mov     qword [rax + rdi * 8], 0
+    jmp     .sh_ev
+.sh_done_l:
+    lea     rax, [hc_Cl]
+    mov     [rax + r12 * 8], r14
+.sh_next:
     inc     r12
-    jmp     .appl
+    jmp     .sh_l
+
+.gr_init:
+    ;    Pass B (growing layers): assign freed VAs to new empty slots [oldC .. newC - 1]
+    mov     r12, [m_expv]
+.gr_l:
+    cmp     r12, Q_NL
+    jae     .done
+    lea     rax, [hc_Cl]
+    mov     r13, [rax + r12 * 8]            ; oldC
+    mov     r14, [r11 + r12 * 8]            ; newC
+    cmp     r14, r13
+    jbe     .gr_next
+    mov     r15, r12
+    shl     r15, 8
+    mov     rcx, r13
+.gr_s:
+    cmp     rcx, r14
+    jae     .gr_done_l
+    test    r9, r9
+    jz      .gr_dry
+    dec     r9
+    lea     rdi, [r15 + rcx]
+    lea     rax, [hc_exp]
+    mov     word [rax + rdi * 2], 0x7fff
+    lea     rsi, [hc_free_va]
+    mov     rax, [rsi + r9 * 8]
+    lea     rsi, [hc_va]
+    mov     [rsi + rdi * 8], rax
+    inc     rcx
+    jmp     .gr_s
+.gr_dry:
+    ; Free stack cannot run dry when sum(hc_Cl) == hc_Ntot (always true after
+    ; hc_pool_init). Stop growing this layer at rcx so no slot gets hc_va == 0.
+.gr_done_l:
+    lea     rax, [hc_Cl]
+    mov     [rax + r12 * 8], rcx
+.gr_next:
+    inc     r12
+    jmp     .gr_l
 .done:
     sfence
     mov     qword [hc_part_dn], 1

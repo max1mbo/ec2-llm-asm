@@ -40,8 +40,9 @@ all: $(BUILD)/test_hello $(BUILD)/test_bw $(BUILD)/test_gemv $(BUILD)/test_gemv_
 # Qwen4-35B-A3B: gfx1032's qwen4_model.asm backend and kernels, assembled with rdna3.inc (gemv_q5k and
 # gemv_q6k are gfx1100's interleaved ones). gfx1201 includes this Makefile but has no Qwen4 target yet.
 ifeq ($(MCPU),gfx1100)
-# Every kernel that qwen4_model.asm includes
-Q4_REFS := $(shell sed -n 's/^%include "\(.*_kernel\)\.inc"$$/\1/p' $(GFX1032)/qwen4_model.asm)
+# Every kernel that qwen4_model.asm includes, excluding RDNA2-only DP4A MoE kernels (%ifndef GFX1100)
+Q4_RDNA2_ONLY := gemv_iq4xs_q8_mt_kernel gemv_q4k_512_q8_mt_kernel q8k_512_quant_kernel
+Q4_REFS := $(filter-out $(Q4_RDNA2_ONLY),$(shell sed -n 's/^%include "\(.*_kernel\)\.inc"$$/\1/p' $(GFX1032)/qwen4_model.asm))
 Q4_OBJS := $(BUILD)/kfd_q4.o $(BUILD)/qwen4_model.o $(BUILD)/cpu_moe.o $(BUILD)/kquant_host.o $(BUILD)/main_q4.o \
            $(BUILD)/gguf_loader_q4.o $(BUILD)/tokenizer_gguf.o $(BUILD)/sampling.o $(BUILD)/syscalls.o \
            $(BUILD)/tokenizer.o $(BUILD)/pretok.o $(BUILD)/math.o

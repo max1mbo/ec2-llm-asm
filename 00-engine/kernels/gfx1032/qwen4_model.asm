@@ -34,10 +34,11 @@ extern sys_openat_ro, sys_fstat, sys_mmap_file, sys_close, sys_mmap_anon
 extern init_rope_freqs, compute_rope_cs
 extern sample_temp
 extern cm_init, cm_check_isa, cm_layer, cm_batch, cm_prof, cb_prof, cb_nue, cb_ue, cb_ucnt, cm_run_parallel, kfd_csig, kfd_enqueue_barrier, kfd_now_ns, kfd_free_bo, kfd_last_handle
+extern cb_gp_tab, cb_gp_xq, cb_gp_xd, cb_gp_y, cb_gp_launch_fn, cb_gp_join_fn, cb_gp_nue, cb_gp_ue, cb_gp_uoff, cb_gp_ucnt, cb_gp_ng
 
 global g_ctx, g_gmod, g_gpu, kv_fp16, pp_serial
 global gpu_model_init, gpu_forward, gpu_prefill_batch, gpu_dma_copy, gpu_reset_state, gpu_save_state, gpu_restore_state, q4_index
-global hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_Ntot, hc_qn, hc_q, m_expv, m_hx, m_lw
+global hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_va, hc_Ntot, hc_qn, hc_q, m_expv, m_hx, m_lw
 
 %define GGML_Q5_K       13
 %define GGML_IQ4_XS     23
@@ -100,7 +101,11 @@ global hc_pick, hc_learn, hc_repart, hc_slot, hc_exp, hc_score, hc_Cl, hc_Ntot, 
 %define PF_W            64              ; tokens per sub-batch (work blocks, batched GEMVs)
 %endif
 %define PF_STG0         (DEC_PKTS + PF_PKMAX + 256) ; staging records of one sub-batch's layer
-%define PF_STGMAX       (PF_W * 96 + 512)
+%define PF_STGMAX       (PF_W * 96 + 1024)
+%if PF_T > 512
+%error "PF_T > 512 exceeds GPU MoE offload buffer capacity (CB_Q)"
+%endif
+%define GP_MAX_PAIRS    ((PF_T / 2) * 8)            ; max (token, expert) pairs in one half-chunk
 %define PF_MAXSEG       12              ; segments (GEMV boundaries + 1) per token and layer
 %define PF_HCUP         0x100           ; marker type of a pk_hcmix6 up (hcup_mt)
 %define PF_MAXMK        12              ; batched GEMV markers per token and layer
@@ -187,6 +192,11 @@ rk_start:
 %include "gemv_bf16_kernel.inc"
 %include "gemv_iq4xs_moe_kernel.inc"
 %include "gemv_q4k_moe512_kernel.inc"
+%ifndef GFX1100
+%include "gemv_iq4xs_q8_mt_kernel.inc"
+%include "gemv_q4k_512_q8_mt_kernel.inc"
+%include "q8k_512_quant_kernel.inc"
+%endif
 %include "q4ew_kernel.inc"
 %include "q4ew_mt_kernel.inc"
 %include "tstamp_kernel.inc"
@@ -240,6 +250,9 @@ msg_pfmis:   db "[qwen4] prefill staging: tokens baked different layer graphs", 
 msg_miss:    db "[qwen4] missing or unexpected tensor: ", 0
 msg_novram:  db "[qwen4] out of VRAM for the dense weights (the model needs about 2.5 GiB free)", 10, 0
 msg_badgguf: db "[qwen4] not a GGUF v3 file this loader can read (truncated, or a type or size out of range)", 10, 0
+%ifndef GFX1100
+msg_gp_oom:  db "[qwen4] note: GPU MoE offload disabled (insufficient VRAM/BAR; keeping hcache + CPU MoE)", 10, 0
+%endif
 msg_ple:     db "[qwen4] PLE table file: ", 0
 msg_load:    db "[qwen4] uploading experts, layer ", 0
 msg_cr:      db 13, 0
@@ -407,6 +420,16 @@ pf_P:       resq 1                      ; host [PF_T][4096]
 pf_xf:      resq 1
 pf_hx:      resq 1
 pf_hy:      resq 1
+%ifndef GFX1100
+m_gp_xq:    resq 1                      ; KA_PUBLIC int8[GP_MAX_PAIRS][2048]
+m_gp_xd:    resq 1                      ; KA_PUBLIC f32[GP_MAX_PAIRS][8]
+m_gp_h:     resq 1                      ; KA_VRAM   f32[GP_MAX_PAIRS][512]
+m_gp_hq:    resq 1                      ; KA_VRAM   int8[GP_MAX_PAIRS][512]
+m_gp_hd:    resq 1                      ; KA_VRAM   f32[GP_MAX_PAIRS][2]
+m_gp_hbs:   resq 1                      ; KA_VRAM   f32[GP_MAX_PAIRS][16]
+m_gp_y:     resq 1                      ; KA_HOST   f32[GP_MAX_PAIRS][2048]
+pf_gp_tab:  resq 1                      ; L_TAB VA for active pf_gpu_moe_go
+%endif
 pf_sv:      resq 5                      ; decode m_slot, m_P, m_xfer, m_hx, m_hy
 pf_n:       resq 1
 pf_totn:    resq 1                      ; total tokens in gpu_prefill_batch call
@@ -3313,6 +3336,54 @@ gpu_model_init:
     test    rax, rax
     js      .nohc
     mov     qword [hc_on], 1
+%ifndef GFX1100
+    ; Allocate GPU MoE offload scratch only after hcache pool is up; non-fatal on OOM
+    push    rcx
+    sub     rsp, 8
+    mov     edi, GP_MAX_PAIRS * 2048
+    mov     esi, KA_PUBLIC
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_xq], rax
+    mov     edi, GP_MAX_PAIRS * 32
+    mov     esi, KA_PUBLIC
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_xd], rax
+    mov     edi, GP_MAX_PAIRS * 2048
+    mov     esi, KA_VRAM
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_h], rax
+    mov     edi, GP_MAX_PAIRS * 512
+    mov     esi, KA_VRAM
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_hq], rax
+    mov     edi, GP_MAX_PAIRS * 8
+    mov     esi, KA_VRAM
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_hd], rax
+    mov     edi, GP_MAX_PAIRS * 64
+    mov     esi, KA_VRAM
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_hbs], rax
+    mov     edi, GP_MAX_PAIRS * 8192
+    mov     esi, KA_HOST
+    call    valloc
+    js      .gp_oom
+    mov     [m_gp_y], rax
+    jmp     .gp_done
+.gp_oom:
+    mov     qword [m_gp_xq], 0          ; disable GPU MoE offload cleanly, keep hcache + CPU MoE
+    lea     rdi, [msg_gp_oom]
+    call    kfd_eputs
+.gp_done:
+    add     rsp, 8
+    pop     rcx
+%endif
     jmp     .expv
 .nohc:
     call    free_vram
@@ -5736,11 +5807,210 @@ pf_join:
 .r:
     ret
 
+%ifndef GFX1100
+; pf_gpu_moe_go(): called from cm_batch once Phase 0.5 has gathered all GPU-hit
+; (token, expert) inputs into m_gp_xq/m_gp_xd. Enqueues DP4A gemv_iq4xs_q8_mt
+; (NT<=4) + q8k_512_quant + gemv_q4k_512_q8_mt (NT<=4) asynchronously.
+pf_gpu_moe_go:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                         ; [rsp]=ntok, [rsp+8]=W_ptr
+    mov     qword [m_pk0], PF_STG0
+    mov     qword [m_npk], PF_STG0
+    mov     r12, [pf_gp_tab]
+    mov     ebp, [cb_gp_nue]
+    ; ---- pass 1: gate|up + fused SwiGLU (gemv_iq4xs_q8_mt, NT<=4)
+    xor     r15d, r15d                      ; 0 = first packet (keep barrier)
+    xor     r13d, r13d                      ; expert idx
+.p1_exp:
+    cmp     r13d, ebp
+    jae     .p2_init
+    lea     rax, [cb_gp_ue]
+    mov     eax, [rax + r13 * 4]
+    mov     rax, [r12 + rax * 8]
+    mov     [rsp + 8], rax                  ; W_gu
+    lea     rax, [cb_gp_uoff]
+    mov     ebx, [rax + r13 * 4]            ; g
+    lea     rax, [cb_gp_ucnt]
+    mov     r14d, [rax + r13 * 4]           ; rem
+.p1_grp:
+    test    r14d, r14d
+    jz      .p1_next
+    mov     ecx, 4
+    cmp     r14d, ecx
+    cmovb   ecx, r14d
+    mov     [rsp], ecx
+    KD      rdi, gemv_iq4xs_q8_mt
+    mov     esi, 32 * 256
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rdx, [rsp + 8]
+    mov     [rax + 0], rdx                  ; W_gu
+    mov     rdx, rbx
+    shl     rdx, 11
+    add     rdx, [m_gp_xq]
+    mov     [rax + 8], rdx                  ; xq
+    mov     rdx, rbx
+    shl     rdx, 5
+    add     rdx, [m_gp_xd]
+    mov     [rax + 16], rdx                 ; xd
+    mov     rdx, rbx
+    shl     rdx, 11
+    add     rdx, [m_gp_h]
+    mov     [rax + 24], rdx                 ; h
+    mov     ecx, [rsp]
+    mov     [rax + 32], ecx                 ; ntok
+    add     ebx, ecx
+    sub     r14d, ecx
+    test    r15d, r15d
+    jz      .p1_first
+    NOBAR
+    jmp     .p1_grp
+.p1_first:
+    mov     r15d, 1
+    jmp     .p1_grp
+.p1_next:
+    inc     r13d
+    jmp     .p1_exp
+    ; ---- pass 1.5: quantize m_gp_h -> m_gp_hq/hd/hbs in VRAM
+.p2_init:
+    KD      rdi, q8k_512_quant
+    mov     esi, [cb_gp_ng]
+    shl     esi, 6                          ; ng * 64 threads (1 WG of 64 per pair)
+    mov     edx, 64
+    xor     ecx, ecx
+    call    pk_add
+    mov     rdx, [m_gp_h]
+    mov     [rax + 0], rdx
+    mov     rdx, [m_gp_hq]
+    mov     [rax + 8], rdx
+    mov     rdx, [m_gp_hd]
+    mov     [rax + 16], rdx
+    mov     rdx, [m_gp_hbs]
+    mov     [rax + 24], rdx
+    ; ---- pass 2: down proj (gemv_q4k_512_q8_mt, NT<=4, DP4A)
+    xor     r15d, r15d
+    xor     r13d, r13d
+.p2_exp:
+    cmp     r13d, ebp
+    jae     .launch
+    lea     rax, [cb_gp_ue]
+    mov     eax, [rax + r13 * 4]
+    mov     rax, [r12 + 2048 + rax * 8]
+    mov     [rsp + 8], rax                  ; W_dn
+    lea     rax, [cb_gp_uoff]
+    mov     ebx, [rax + r13 * 4]            ; g
+    lea     rax, [cb_gp_ucnt]
+    mov     r14d, [rax + r13 * 4]           ; rem
+.p2_grp:
+    test    r14d, r14d
+    jz      .p2_next
+    mov     ecx, 4
+    cmp     r14d, ecx
+    cmovb   ecx, r14d
+    mov     [rsp], ecx
+    KD      rdi, gemv_q4k_512_q8_mt
+    mov     esi, 32 * 256
+    mov     edx, 256
+    xor     ecx, ecx
+    call    pk_add
+    mov     rdx, [rsp + 8]
+    mov     [rax + 0], rdx                  ; W_dn
+    mov     rdx, rbx
+    shl     rdx, 9
+    add     rdx, [m_gp_hq]
+    mov     [rax + 8], rdx                  ; hq
+    mov     rdx, rbx
+    shl     rdx, 3
+    add     rdx, [m_gp_hd]
+    mov     [rax + 16], rdx                 ; hd
+    mov     rdx, rbx
+    shl     rdx, 6
+    add     rdx, [m_gp_hbs]
+    mov     [rax + 24], rdx                 ; hbs
+    mov     rdx, rbx
+    shl     rdx, 13
+    add     rdx, [m_gp_y]
+    mov     [rax + 32], rdx                 ; y
+    mov     ecx, [rsp]
+    mov     [rax + 40], ecx                 ; ntok
+    add     ebx, ecx
+    sub     r14d, ecx
+    test    r15d, r15d
+    jz      .p2_first
+    NOBAR
+    jmp     .p2_grp
+.p2_first:
+    mov     r15d, 1
+    jmp     .p2_grp
+.p2_next:
+    inc     r13d
+    jmp     .p2_exp
+.launch:
+    ; Ensure the final down-projection packet carries an AQL barrier so it cannot
+    ; signal completion while earlier NOBAR down-projection dispatches are writing m_gp_y.
+    mov     rax, [m_npk]
+    dec     rax
+    imul    rax, rax, PK_SIZE
+    lea     rcx, [m_pkts]
+    and     dword [rcx + rax + 32], ~KQ_NOBAR
+    call    pf_go
+    mov     qword [m_pk0], DEC_PKTS
+    mov     qword [m_npk], DEC_PKTS
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+pf_gpu_moe_join:
+    jmp     pf_join
+%endif
+
 ; pf_cpu_pend(): the pending CPU expert layer for its tokens
 pf_cpu_pend:
     mov     rax, [pf_pend]
     cmp     rax, -1
     je      .r
+%ifndef GFX1100
+    mov     qword [cb_gp_tab], 0
+    cmp     qword [hc_on], 0
+    je      .nogp
+    cmp     qword [hc_warmed], 0
+    je      .nogp
+    cmp     qword [m_gp_xq], 0
+    je      .nogp
+    cmp     qword [m_npk], DEC_PKTS
+    jne     .nogp
+    mov     rcx, [pf_pr1]
+    sub     rcx, [pf_pr0]
+    cmp     rcx, PF_T / 2                   ; m_gp_* holds GP_MAX_PAIRS = (PF_T / 2) * 8
+    ja      .nogp
+    imul    edx, eax, L_SIZE
+    lea     rcx, [m_lw]
+    mov     r8, [rcx + rdx + L_TAB]
+    mov     [cb_gp_tab], r8
+    mov     [pf_gp_tab], r8
+    mov     r8, [m_gp_xq]
+    mov     [cb_gp_xq], r8
+    mov     r8, [m_gp_xd]
+    mov     [cb_gp_xd], r8
+    mov     r8, [m_gp_y]
+    mov     [cb_gp_y], r8
+    lea     r8, [pf_gpu_moe_go]
+    mov     [cb_gp_launch_fn], r8
+    lea     r8, [pf_gpu_moe_join]
+    mov     [cb_gp_join_fn], r8
+.nogp:
+%endif
     mov     rdi, [pf_pr0]
     imul    rdi, rdi, PF_SLOT_HX
     add     rdi, [pf_hx]
