@@ -61,6 +61,7 @@ Nitro), and the instance is terminated, which also discards its console buffer.
 | `netsplit.py` | network vs model time, HTTP vs LLMP (server times from the COM1 log); `netsplit-m7i-flex.large.txt`: a run from ~27 ms away |
 | `batchscale.py` | would batched decode pay off: step time vs N (prefill of N tokens past a cached prefix, from LLMP's END); `batchscale-m7i-flex.large.txt` |
 | `slotbench.py` | LLMP throughput vs concurrent clients (`slots=`); `slotbench-m7i-flex.large.txt` |
+| `httpbench.py` | the same load over the OpenAI HTTP API (llama-server: `bench/llama-server.sh` as user-data) |
 | `llmp.py` | LLMP client (UDP, stdlib only): `ec2/llmp.py HOST "prompt" [--loss 0.2]`; protocol in `02-baremetal-os/llmp.asm` |
 
 ## What Nitro looks like from a bare-metal guest
@@ -332,6 +333,22 @@ Throughput (`slotbench.py`, 100 tokens per client, all at once):
 | 8 | 65.6 | 3.2x | 213 | 2.9x |
 | 16 | 102.4 | 5.0x | 327 | 4.5x |
 
+With that kernel (b2d6868), against llama.cpp's `llama-server --parallel 16`
+(continuous batching, b12819, same GGUF weights) on the same instance type,
+same prompts and client (`ec2/httpbench.py`, `ec2/bench/llama-server.sh`), tok/s:
+
+| clients | unikernel, LLMP, slots=16 | Linux, llama-server, HTTP |
+|---:|---:|---:|
+| 1 | 20.1 | 18.7 |
+| 2 | 28.6 | 28.8 |
+| 4 | 50.3 | 52.0 |
+| 8 | 77.3 | 82.2 |
+| 16 | 101.7 | 121.3 |
+
+Even up to 4 clients; at 16 llama.cpp is 19% ahead (its step at B = 16 is
+~119 ms vs ~122-139 here: attention and the per-row LM head, see below).
+One run each, flex instances: a few % of noise.
+
 Replies of 4 / 8 / 16 concurrent greedy requests are byte-identical to the
 same requests one by one (`tests/qemu/slots_test.py`, QEMU and EC2) when the
 prompts are cached the same way: a cold slot prefills the whole prompt (AMX
@@ -350,8 +367,7 @@ Where a decode step goes (rdtsc per phase, summed over the 28 layers, EC2):
   it now takes a pass of 2, 4, 8 or 16 tokens (same bytes, `make test-q8r`).
   QEMU, step time: B = 2 29.8 -> 18.1 ms, B = 4 31.0 -> 22.8 ms, B = 8
   33.7 -> 29.8 ms (one token 13.8 ms); 2 clients 107 tok/s (1.5x), 4 166
-  (2.4x). Not rerun on EC2 yet. AMX at B = 16 is no faster than VNNI on
-  2 vCPU.
+  (2.4x). AMX at B = 16 is no faster than VNNI on 2 vCPU.
 - Attention costs ~1.5 ms per sequence per step at ~100 tokens of context
   (f16 KV traffic) and grows with B and context; the LM head (~23 ms) is
   shared by all B.
