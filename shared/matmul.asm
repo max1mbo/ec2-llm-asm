@@ -1884,8 +1884,8 @@ align 16
 %define Q8R_SP      4544
 %define Q8R_FRAME   (4544 + 8 + 64)
 
-; Q8R_BLK q: block q of the group (codes at r13 + 32 q) against 16 tokens
-%macro Q8R_BLK 1
+; Q8R_BLK q, nt: block q of the group (codes at r13 + 32 q) against nt tokens
+%macro Q8R_BLK 2
 %assign qr_i 0
 %rep 8
     mov         r8, [rsp + Q8R_OFF + 8 * qr_i]
@@ -1925,7 +1925,7 @@ align 16
 %assign qr_i qr_i + 1
 %endrep
 %assign qr_t 0
-%rep 16
+%rep %2
     vpbroadcastd zmm%[qr_t], [r15 + qr_t * Q8B_XS_STRIDE + 4 * %1]
 %assign qr_t qr_t + 1
 %endrep
@@ -1933,7 +1933,7 @@ align 16
 %rep 8
 %assign qr_w 16 + qr_j
 %assign qr_t 0
-%rep 16
+%rep %2
     vpdpbusd    zmm%[qr_t], zmm%[qr_w], [rsi + qr_t * Q8B_XQ_STRIDE + 32 * %1 + 4 * qr_j]{1to16}
 %assign qr_t qr_t + 1
 %endrep
@@ -1941,7 +1941,7 @@ align 16
 %endrep
     vmovaps     zmm30, [rsp + Q8R_WS + 64 * %1]
 %assign qr_t 0
-%rep 16
+%rep %2
     vcvtdq2ps   zmm%[qr_t], zmm%[qr_t]
     vmulps      zmm28, zmm30, [r14 + qr_t * Q8B_XS_STRIDE + 4 * %1]{1to16}   ; ws * xs
     vmovaps     zmm29, [rsp + Q8R_F + (16 * %1 + qr_t) * 64]
@@ -1950,6 +1950,58 @@ align 16
 %assign qr_t qr_t + 1
 %endrep
 %endmacro
+
+; Q8R_GROUPS nt: all K/128 groups of the 16 rows against tokens t0 .. t0+nt-1
+%macro Q8R_GROUPS 1
+%%group:
+    ; ws of the group's 4 blocks for the 16 rows
+    cmp     dword [rel g_fp16_scales], 0
+    je      %%ws32
+    vpxord      zmm0, zmm0, zmm0
+    vpxord      zmm1, zmm1, zmm1
+    kmovw       k2, k1
+    vpgatherdd  zmm0{k2}, [r12 + zmm27]         ; fp16 ws of blocks 0, 1
+    kmovw       k2, k1
+    vpgatherdd  zmm1{k2}, [r12 + zmm27 + 4]     ; 2, 3
+    vpmovdw     ymm2, zmm0
+    vcvtph2ps   zmm2, ymm2
+    vmovaps     [rsp + Q8R_WS], zmm2
+    vpsrld      zmm0, zmm0, 16
+    vpmovdw     ymm2, zmm0
+    vcvtph2ps   zmm2, ymm2
+    vmovaps     [rsp + Q8R_WS + 64], zmm2
+    vpmovdw     ymm2, zmm1
+    vcvtph2ps   zmm2, ymm2
+    vmovaps     [rsp + Q8R_WS + 128], zmm2
+    vpsrld      zmm1, zmm1, 16
+    vpmovdw     ymm2, zmm1
+    vcvtph2ps   zmm2, ymm2
+    vmovaps     [rsp + Q8R_WS + 192], zmm2
+    add     r12, 8
+    jmp     %%blocks
+%%ws32:
+%assign qr_q 0
+%rep 4
+    vpxord      zmm0, zmm0, zmm0
+    kmovw       k2, k1
+    vpgatherdd  zmm0{k2}, [r12 + zmm27 + 4 * qr_q]
+    vmovaps     [rsp + Q8R_WS + 64 * qr_q], zmm0
+%assign qr_q qr_q + 1
+%endrep
+    add     r12, 16
+%%blocks:
+    Q8R_BLK 0, %1
+    Q8R_BLK 1, %1
+    Q8R_BLK 2, %1
+    Q8R_BLK 3, %1
+    add     r13, 128
+    add     rsi, 128
+    add     r14, 16
+    add     r15, 16
+    dec     qword [rsp + Q8R_GN]
+    jnz     %%group
+%endmacro
+
 
 global q8r_vnni_range                   ; also the AMX kernel's row-tail fallback
 q8r_vnni_range:
@@ -2037,53 +2089,25 @@ q8r_vnni_range:
     lea     rcx, [rel q8b_xs]
     add     r14, rcx                    ; its block scales
 
-.group:
-    ; ws of the group's 4 blocks for the 16 rows
-    cmp     dword [rel g_fp16_scales], 0
-    je      .ws32
-    vpxord      zmm0, zmm0, zmm0
-    vpxord      zmm1, zmm1, zmm1
-    kmovw       k2, k1
-    vpgatherdd  zmm0{k2}, [r12 + zmm27]         ; fp16 ws of blocks 0, 1
-    kmovw       k2, k1
-    vpgatherdd  zmm1{k2}, [r12 + zmm27 + 4]     ; 2, 3
-    vpmovdw     ymm2, zmm0
-    vcvtph2ps   zmm2, ymm2
-    vmovaps     [rsp + Q8R_WS], zmm2
-    vpsrld      zmm0, zmm0, 16
-    vpmovdw     ymm2, zmm0
-    vcvtph2ps   zmm2, ymm2
-    vmovaps     [rsp + Q8R_WS + 64], zmm2
-    vpmovdw     ymm2, zmm1
-    vcvtph2ps   zmm2, ymm2
-    vmovaps     [rsp + Q8R_WS + 128], zmm2
-    vpsrld      zmm1, zmm1, 16
-    vpmovdw     ymm2, zmm1
-    vcvtph2ps   zmm2, ymm2
-    vmovaps     [rsp + Q8R_WS + 192], zmm2
-    add     r12, 8
-    jmp     .blocks
-.ws32:
-%assign qr_q 0
-%rep 4
-    vpxord      zmm0, zmm0, zmm0
-    kmovw       k2, k1
-    vpgatherdd  zmm0{k2}, [r12 + zmm27 + 4 * qr_q]
-    vmovaps     [rsp + Q8R_WS + 64 * qr_q], zmm0
-%assign qr_q qr_q + 1
-%endrep
-    add     r12, 16
-.blocks:
-    Q8R_BLK 0
-    Q8R_BLK 1
-    Q8R_BLK 2
-    Q8R_BLK 3
-    add     r13, 128
-    add     rsi, 128
-    add     r14, 16
-    add     r15, 16
-    dec     qword [rsp + Q8R_GN]
-    jnz     .group
+    mov     rcx, [rel q8b_n]            ; tokens left: a pass of 2, 4, 8 or 16
+    sub     rcx, [rsp + Q8R_T0]
+    cmp     rcx, 2
+    jbe     .g2
+    cmp     rcx, 4
+    jbe     .g4
+    cmp     rcx, 8
+    jbe     .g8
+    Q8R_GROUPS 16
+    jmp     .gdone
+.g8:
+    Q8R_GROUPS 8
+    jmp     .gdone
+.g4:
+    Q8R_GROUPS 4
+    jmp     .gdone
+.g2:
+    Q8R_GROUPS 2
+.gdone:
 
     ; out = ((F0 + F1) + (F2 + F3)) + 0 for tokens t0 .. min(t0 + 16, n) - 1
     mov     rcx, [rel q8b_n]

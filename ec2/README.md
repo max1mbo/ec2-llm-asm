@@ -345,9 +345,13 @@ Where a decode step goes (rdtsc per phase, summed over the 28 layers, EC2):
 | B = 8 (VNNI) | 17.7 | 12.3 | 9.6 | 26.4 | 13.7 | 23.2 | ~104 |
 | B = 16 (AMX) | 17.6 | 25.0 | 9.9 | 26.3 | 12.9 | 22.7 | ~117 |
 
-- The batched VNNI kernel (`q8r_vnni_range`) computes 16 tokens per pass
-  whatever B is, so B = 2..16 cost the same and B = 2 gains nothing; AMX at
-  B = 16 is no faster than VNNI on 2 vCPU.
+- The batched VNNI kernel (`q8r_vnni_range`) used to compute 16 tokens per
+  pass whatever B was, so B = 2..16 cost the same and B = 2 gained nothing;
+  it now takes a pass of 2, 4, 8 or 16 tokens (same bytes, `make test-q8r`).
+  QEMU, step time: B = 2 29.8 -> 18.1 ms, B = 4 31.0 -> 22.8 ms, B = 8
+  33.7 -> 29.8 ms (one token 13.8 ms); 2 clients 107 tok/s (1.5x), 4 166
+  (2.4x). Not rerun on EC2 yet. AMX at B = 16 is no faster than VNNI on
+  2 vCPU.
 - Attention costs ~1.5 ms per sequence per step at ~100 tokens of context
   (f16 KV traffic) and grows with B and context; the LM head (~23 ms) is
   shared by all B.
@@ -426,7 +430,7 @@ boots with 2 GiB; EC2 boots UEFI.
 
 - Rerun A/B on EC2 with batched prefill, on non-flex instances
   (`c7i.large` / `c7a.large`, paid plan) for stable numbers.
-- Batched decode: VNNI kernel variants for 4 / 8 tokens (B = 2..8), KV int8
+- Batched decode: KV int8
   (attention traffic), shared prefix blocks between slots.
 - An HTTP -> LLMP gateway in front, so OpenAI clients get the batch.
 - Network: HTTP keep-alive, window scaling, WC mapping of the LLQ BAR,
